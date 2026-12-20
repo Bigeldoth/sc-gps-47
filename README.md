@@ -19,6 +19,14 @@ SpaceDrive continuously reads local coordinates from the game's debug HUD (`Zone
 2. Press Shift+F2 in SpaceDrive. Under Navigation select Beta, enter the Game Telemetry Passphrase and save. Windows Credential Manager stores it under `SpaceDrive/StarCitizen/Telemetry`. To replace a regenerated passphrase enter the new one and save again.
 3. In the pilot seat, HDG shows the compass heading. The speed readout is in m/s. SpaceDrive integrates recent speed samples to check for impossible jumps in OCR positions. On foot, during quantum travel or if the feed drops, regular OCR guidance takes over.
 4. For a surface destination in the same known coordinate frame, BRG shows the experimental bearing and turn from the ship's nose when planetary altitude is available. The local north convention (+Z) still needs verification in game. TRK shows the turn from the direction of travel, which may differ during lateral or decoupled flight.
+5. To display the optional **3D guidance arrow**, enable **Show arrow** under **Navigation** in Beta, then save. Drag the dial while a surface turn is available. **Lock position** lets clicks pass through to the game. Size ranges from 50% to 200%. **Recenter** returns the dial to the lower centre of the display after saving. The arrow hides inside the arrival radius or when guidance is unavailable.
+
+The heading and arrow use the latest ship heading every 50 ms. Below 1 m/s,
+only the surface bearing is smoothed, following the shortest arc across north.
+At rest, a brief OCR dropout can retain guidance for up to 1.25 seconds from
+the last fix while the instruments remain live. A new zone requires two
+consistent fixes before the tracker changes frames. The displacement check
+allows 3 m at rest and increases its margin with speed up to 20 m.
 
 Switch back to Live and save to disconnect. Flight data stays on this computer.
 SpaceDrive is an independent, free community project, unaffiliated with RSI and Cloud Imperium Games.
@@ -33,12 +41,19 @@ Disable recording after the flight. The log contains coordinates and target name
   100 ms of the screenshot. `speed_km_s` remains the OCR tracker estimate in km/s.
 - `brg_deg` is the calculated surface bearing for a valid accepted fix.
   `heading_correction_deg` is the shortest signed turn from HDG to BRG (positive right).
+  `raw_brg_deg` is the bearing before angular smoothing. The `filtered_x`,
+  `filtered_y` and `filtered_z` fields identify the position used for guidance.
+  `zone_pending` marks an unconfirmed change of coordinate frame.
 - `t_capture` and `t_telemetry` are local monotonic seconds. A positive
   `telemetry_offset_ms` means the game sample arrived after capture.
   `telemetry_epoch` separates discontinuous streams.
 - When speed validation runs, compare `ocr_displacement_m` with `travel_limit_m`
   over `fix_interval_s` since the last accepted fix. A failed speed check sets
   `reason` to `telemetry_speed`. Unavailable fields are null. Zero is a valid reading.
+
+Use `python tools/replay_beta_flight.py --help` to replay a JSONL recording
+offline with the relevant POIs and filter settings. Without a high-rate
+instrument trace, the tool interpolates speed between recorded samples.
 
 ---
 
