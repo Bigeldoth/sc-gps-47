@@ -1545,7 +1545,7 @@ class GPSOverlay(QMainWindow):
         age_val = age if age is not None else 999
         border_color = _padek_interp(_PADEK_BORDER_STOPS, age_val)
         coord_color  = _padek_interp(_PADEK_COORD_STOPS,  age_val)
-        label_texts  = ["LIVE", "AGING", "STALE", "LOST"]
+        label_texts  = ["FRESH" if self._beta else "LIVE", "AGING", "STALE", "LOST"]
         label_text   = label_texts[level]
 
         if age is None:
@@ -1689,6 +1689,7 @@ class GPSOverlay(QMainWindow):
         else:
             self._flight_timer.stop()
             self._flight.stop()
+        self._refresh_pos_color()
         self._refresh_flight()
 
     def _refresh_flight(self):

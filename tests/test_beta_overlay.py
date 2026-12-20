@@ -57,6 +57,7 @@ def test_heading_changes_at_rest_and_falls_back_to_live(overlay):
     overlay._flight.start.assert_called_once_with("fixture")
     overlay._on_worker_result(fix(t))
     overlay._refresh_flight()
+    assert overlay._live_label.text() == "FRESH"
     assert "HDG 045°" in overlay.flight_label.text()
     assert "BRG 090° →45°" in overlay.flight_label.text()
     sample = FlightSample(t + .4, 0, 120, True)
