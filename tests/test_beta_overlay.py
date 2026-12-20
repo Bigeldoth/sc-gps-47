@@ -93,7 +93,7 @@ def test_logged_rejection_and_dropout_keep_zero_readings_without_old_bearing(ove
     assert first["brg_deg"] == 90 and first["travel_limit_m"] is None
     assert rejected["reason"] == "telemetry_speed"
     assert rejected["ocr_displacement_m"] == pytest.approx(150)
-    assert rejected["travel_limit_m"] == pytest.approx(20)
+    assert rejected["travel_limit_m"] == pytest.approx(3)
     assert missing["status"] == "no_read"
     for row in (rejected, missing):
         assert row["hdg_deg"] == row["ship_speed_m_s"] == 0
@@ -207,3 +207,76 @@ def test_kalman_rejection_cannot_publish_or_cache_bad_fix(overlay, monkeypatch):
     overlay._on_worker_result(fix(t + .2, .005))
     assert overlay._last_raw_fix[0] == overlay._last_coord_ts == t
     assert len(overlay._pos_buffer) == 1
+
+
+def test_zone_change_requires_two_consistent_positions_and_resets_history(overlay, records):
+    t = time.monotonic() - .4
+    pilot(overlay, t)
+    overlay._on_worker_result(fix(t))
+    for offset, x in [(.1, 2000), (.2, 100), (.3, 100.001)]:
+        overlay._on_worker_result(dict(fix(t + offset, x), ooc="NewMoon"))
+        if offset < .3:
+            assert overlay.current_data["ooc"] == "Daymar"
+            assert overlay._last_raw_fix[0] == t
+    first, bad, candidate, confirmed = records()
+    assert bad["zone_pending"] and candidate["zone_pending"]
+    assert confirmed["status"] == "ok" and not confirmed["zone_pending"]
+    assert confirmed["filtered_x"] == pytest.approx(100.001)
+    assert confirmed["brg_deg"] is None
+    assert len(overlay._pos_buffer) == 1
+
+
+def test_spurious_zone_and_metres_do_not_move_nyx_fix(overlay, records):
+    t = time.monotonic() - .4
+    pilot(overlay, t)
+    overlay.nav.set_target(331.1774, -947.976, 35.5365, "Test", "nyx1", "surface")
+    for i, (zone, x) in enumerate([("7Zone:nyxl", 331.142), ("Zone:_nvs.2", 332.162),
+                                   (".    7Zone:nyxl", 331.142), ("Zone:nvxi", 331.147),
+                                   ("7Zone:nyxl", 331.142)]):
+        overlay._on_worker_result(dict(x=x, y=-948.0147, z=35.476, ooc=zone, t_capture=t+i*.1))
+    first, jump, same, extra, recovered = records()
+    assert jump["reason"] == extra["reason"] == "telemetry_speed"
+    assert jump["zone_pending"] and not extra["zone_pending"]
+    assert extra["ocr_displacement_m"] == pytest.approx(5.)
+    assert all(r["brg_deg"] == first["brg_deg"] for r in (same, recovered))
+    assert overlay._pending_zone is None
+
+
+def test_arrow_follows_latest_hdg_without_waiting_for_ocr(overlay, monkeypatch):
+    t = time.monotonic() - .4
+    assert overlay._guidance_arrow is None
+    overlay.config_manager.config.set("Navigation", "arrow_enabled", "True")
+    pilot(overlay, t)
+    arrow = overlay._guidance_arrow
+    assert arrow.isHidden()
+    overlay._on_worker_result(fix(t))
+    overlay._refresh_flight()
+    assert arrow.isVisible() and arrow._angle == pytest.approx(45)
+    arrow.position_changed.emit(90, 75)
+    assert overlay.config_manager.get_arrow_position() == (90, 75)
+    first = overlay._bearing.timestamp
+    for hdg in (359, 0, 90, 120):
+        current = FlightSample(t + .4, 0., hdg, True)
+        overlay._flight.snapshot.return_value = TelemetrySnapshot("connected", (current,), 2)
+        overlay._refresh_flight()
+        assert arrow._angle == pytest.approx((90 - hdg + 180) % 360 - 180)
+        assert f"HDG {hdg:03d}°" in overlay.flight_label.text()
+        assert overlay._bearing.timestamp == first
+    overlay.is_visible = False
+    overlay._refresh_flight()
+    assert arrow.isHidden()
+    overlay.is_visible = True
+    overlay._refresh_flight()
+    assert arrow.isVisible()
+    overlay._on_worker_result(fix(t + .1, None))
+    overlay._refresh_flight()
+    assert arrow.isVisible()  # A single missing frame at rest.
+    monkeypatch.setattr(overlay, "_coord_age_s", lambda: 1.4)
+    overlay._refresh_flight()
+    assert arrow.isHidden()
+    overlay._flight.snapshot.return_value = TelemetrySnapshot("stale", (), 3)
+    overlay._refresh_flight()
+    assert arrow.isHidden()
+    overlay.config_manager.config.set("Navigation", "mode", "live")
+    overlay._apply_flight_mode()
+    assert overlay._guidance_arrow is None

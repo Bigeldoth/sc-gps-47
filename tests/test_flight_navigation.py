@@ -8,7 +8,33 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from flight_navigation import compass_bearing_deg, heading_correction_deg, travel_limit_km
+from flight_navigation import BearingStabilizer, compass_bearing_deg, heading_correction_deg, travel_limit_km
+
+
+def test_bearing_smoothing_takes_short_arc_and_never_blends_targets_or_cruise():
+    tracker = BearingStabilizer()
+    target = {}
+    tracker.update(359., 1., 0., target)
+    tracker.update(1., 1.4, 0., target)
+    assert 359 < tracker.value < 360
+    tracker.update(2., 1.8, 0., target)
+    assert 0 < tracker.value < 2
+    tracker.update(5., 2., 0., {})
+    assert tracker.value == 5
+    tracker.update(6., 2.4, 100., tracker.target)
+    assert tracker.value == 6
+    tracker.update(7., 2.8, 0., tracker.target)
+    assert tracker.value == 7
+    tracker.update(8., 5., 0., tracker.target)
+    assert tracker.value == 8
+    tracker.update(None, 5.2, 0., target)
+    assert tracker.value is tracker.target is None
+
+
+def test_stationary_guard_tightens_without_penalizing_flight():
+    for speed, limit_m in ((0, 3), (10, 7.2), (100, 42)):
+        samples = [Sample(0, speed), Sample(.2, speed)]
+        assert travel_limit_km(samples, 0, .2) == pytest.approx(limit_m / 1000)
 
 
 class Sample(NamedTuple):

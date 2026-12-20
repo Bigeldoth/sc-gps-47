@@ -9,8 +9,10 @@ from navigation import _normalize_zone, _surface_is_body_relative, normalize_ang
 # Longer gaps inside the interval invalidate the speed constraint entirely.
 _MAX_EDGE_S = 0.10
 _MAX_GAP_S = 0.25
-# Initial tuning: the existing Kalman position noise scale (20 m) plus
-# 10% of the integrated distance for sample timing and interpolation error.
+# Allow a few metres for OCR quantisation and rotation about the ship's
+# pivot. Increase the timing allowance in motion, up to the original 20 m.
+_REST_MARGIN_M = 3.0
+_TIMING_ALLOWANCE_S = 0.20
 _POSITION_MARGIN_M = 20.0
 _TRAVEL_MARGIN = 0.10
 
@@ -63,7 +65,9 @@ def travel_limit_km(samples, start_t, end_t) -> float | None:
         end_speed = left.speed_m_s + slope * (end - left.t)
         distance_m += 0.5 * (start_speed + end_speed) * (end - start)
 
-    limit_m = distance_m * (1.0 + _TRAVEL_MARGIN) + _POSITION_MARGIN_M
+    average_speed = distance_m / (end_t - start_t)
+    margin = min(_POSITION_MARGIN_M, _REST_MARGIN_M + average_speed * _TIMING_ALLOWANCE_S)
+    limit_m = distance_m * (1.0 + _TRAVEL_MARGIN) + margin
     return limit_m / 1000.0 if math.isfinite(limit_m) else None
 
 
@@ -116,3 +120,36 @@ def heading_correction_deg(bearing, heading) -> float | None:
     if not math.isfinite(bearing) or not math.isfinite(heading):
         return None
     return normalize_angle_signed(bearing - heading)
+
+
+class BearingStabilizer:
+    """Smooth only the direction to the target, once per accepted GPS fix.
+
+    The heading never enters this filter. At cruise, on a new target or
+    after loss of tracking, take the new azimuth immediately.
+    """
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.value = self.raw = self.timestamp = None
+        self.target = None
+        self.at_rest = False
+
+    def update(self, bearing, timestamp, speed, target):
+        if bearing is None:
+            self.reset()
+            return
+        resting = speed is not None and 0 <= speed < 1.0
+        value = bearing
+        if self.value is not None and self.target is target and resting and self.at_rest:
+            elapsed = timestamp - self.timestamp
+            change = normalize_angle_signed(bearing - self.value)
+            if 0 < elapsed < 2 and abs(change) < 10:
+                # Shortest arc across north. Ignore sub-pixel jitter but
+                # preserve slow drift as soon as the error exceeds 0.1°.
+                gain = -math.expm1(-elapsed / 0.85) if abs(change) > 0.1 else 0.0
+                value = (self.value + gain * change) % 360.0
+        self.target = target
+        self.raw, self.value = bearing, value
+        self.timestamp, self.at_rest = timestamp, resting

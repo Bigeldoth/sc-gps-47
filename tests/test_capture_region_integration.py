@@ -298,12 +298,15 @@ def test_capture_reset_clears_measurements_and_zone_lock_but_preserves_target(ov
         current_data={'x': 100, 'y': 200, 'z': 300}, _pos_buffer=[(100, 200, 300)],
         _velocity_tracker=tracker, nav=nav, _capture_error=None,
         _last_coord_ts=10, _last_known_ooc='Stanton_1_Hurston',
+        _pending_zone=('other', 1, 10, (4, 5, 6)), _reset_bearing=Mock(),
         _save_snapshot={'x': 100}, _overlay_message=('old', 100),
         _last_vel_heading=90, _heading_unstable_until=20,
         pos_label=Mock(), poi_data_updated=Mock(),
         _refresh_pos_color=Mock(), _refresh_nav_label=Mock(),
     )
     overlay_module.GPSOverlay._reset_capture_navigation(state)
+    state._reset_bearing.assert_called_once_with()
+    assert state._pending_zone is None
     assert nav.target is target and not nav._zone_match_locked
     assert not state._pos_buffer and tracker.position is None
     assert state.current_data['x'] is None and state._last_coord_ts is None

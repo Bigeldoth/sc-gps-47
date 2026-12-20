@@ -27,7 +27,7 @@ def _normalize_zone(name):
     if not name:
         return ""
     # OCR may include the HUD label, while imported POIs omit it.
-    name = re.sub(r'^\s*7?[zf7]one\s*:\s*', '', name.lower())
+    name = re.sub(r'^[\W_]*7?[zf7]one\s*:\s*', '', name.lower())
     key = re.sub(r'[^a-z0-9]+', '', name)
     # Narrowly correct observed HUD font confusions on nyx1. Do not
     # fuzzy-match other planet or moon numbers for the compass.
