@@ -4,12 +4,60 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE.txt)
 [![Python: 3.10–3.14](https://img.shields.io/badge/Python-3.10%E2%80%933.14-yellow.svg)](https://www.python.org/)
-[![Anti-cheat](https://img.shields.io/badge/EAC-safe-green.svg)](#anti-cheat-security)
 [![Download](https://img.shields.io/github/v/release/Bigeldoth/sc-gps-47?label=download&include_prereleases)](https://github.com/Bigeldoth/sc-gps-47/releases/latest)
 
 > **Installer hosted on the project VPS** — see the [latest release](https://github.com/Bigeldoth/sc-gps-47/releases/latest) for the direct download link, or fetch the always-current pointer at [`/releases/latest.json`](https://padek-interactive.tech/releases/latest.json).
 
-SpaceDrive continuously reads coordinates from the third text line of the game's debug HUD (`Zone: <name> Pos: X Y Z`) and provides an always-on-top overlay with distance, heading and data freshness indicator. The zone name may vary; no `OOC` prefix is required. No memory reading — 100% screenshot-based.
+SpaceDrive continuously reads local coordinates from the game's debug HUD (`Zone: <name> Pos: X Y Z`) and provides an always-on-top overlay with distance, heading and data freshness indicator. The zone name may vary. No `OOC` prefix is required.
+
+## SpaceDrive 2.0 navigation modes
+
+**Live** is the default, including after an update. It uses the existing OCR navigation.
+**Beta** adds local ship instruments from the [Star Citizen Telemetry API](https://developers.robertsspaceindustries.com/sc/sdk/5.0.0/telemetry/).
+
+1. Keep `r_DisplayInfo 2` enabled for coordinates. In Star Citizen, open Options → Comms, FOIP, VR & Head Tracking, select Local Only and enable Game Telemetry. Actions can stay off.
+2. Press Shift+F2 in SpaceDrive. Under Navigation select Beta, enter the Game Telemetry Passphrase and save. Windows Credential Manager stores it under `SpaceDrive/StarCitizen/Telemetry`. To replace a regenerated passphrase enter the new one and save again.
+3. In the pilot seat, HDG shows the compass heading. The speed readout is in m/s. SpaceDrive integrates recent speed samples to check for impossible jumps in OCR positions. On foot, during quantum travel or if the feed drops, regular OCR guidance takes over.
+4. For a surface destination in the same known coordinate frame, BRG shows the experimental bearing and turn from the ship's nose when planetary altitude is available. The local north convention (+Z) still needs verification in game. TRK shows the turn from the direction of travel, which may differ during lateral or decoupled flight.
+5. To display the optional **3D guidance arrow**, enable **Show arrow** under **Navigation** in Beta and save. Select a surface POI and press **GO**. Look near the bottom centre of the screen. The movable dial shows an orange **WAIT** reticle until it has a valid turn, then a turquoise arrow. Drag it to move it. **Lock position** lets clicks pass through to the game. Size ranges from 50% to 200%. **Recenter** returns it to the lower centre of the display after saving.
+
+If coordinates or flight instruments become unavailable, the dial turns orange and shows **LOST**. It freezes the last valid turn for that destination until guidance resumes. The frozen angle is for reference only. It never feeds back into the bearing calculation or telemetry logs. Arrival, a confirmed zone change, changing the destination or resetting navigation clears the previous turn.
+
+The flight line identifies missing inputs. **GPS** needs fresh HUD coordinates, **HDG** needs a valid ship heading, **ALT** needs planetary altitude, **ZONE** needs a matching coordinate frame, **SYNC** needs instruments paired with a new capture, and **BRG** needs a usable surface bearing. The application log records dial state changes and window position even when detailed flight recording is off.
+
+The heading and arrow use the latest ship heading every 50 ms. Below 1 m/s,
+only the surface bearing is smoothed, following the shortest arc across north.
+At rest, a brief OCR dropout can retain guidance for up to 1.25 seconds from
+the last fix while the instruments remain live. A new zone requires two
+consistent fixes before the tracker changes frames. The displacement check
+allows 3 m at rest and increases its margin with speed up to 20 m.
+
+Switch back to Live and save to disconnect. Flight data stays on this computer.
+SpaceDrive is an independent, free community project, unaffiliated with RSI and Cloud Imperium Games.
+
+### Logging a flight test
+
+Enable **Options → Debug → Record navigation telemetry** and save. Each OCR
+result adds a line to `%LOCALAPPDATA%\SpaceDrive\logs\telemetry-*.jsonl`.
+Disable recording after the flight. The log contains coordinates and target names.
+
+- `hdg_deg` and `ship_speed_m_s` come from the nearest local game sample within
+  100 ms of the screenshot. `speed_km_s` remains the OCR tracker estimate in km/s.
+- `brg_deg` is the calculated surface bearing for a valid accepted fix.
+  `heading_correction_deg` is the shortest signed turn from HDG to BRG (positive right).
+  `raw_brg_deg` is the bearing before angular smoothing. The `filtered_x`,
+  `filtered_y` and `filtered_z` fields identify the position used for guidance.
+  `zone_pending` marks an unconfirmed change of coordinate frame.
+- `t_capture` and `t_telemetry` are local monotonic seconds. A positive
+  `telemetry_offset_ms` means the game sample arrived after capture.
+  `telemetry_epoch` separates discontinuous streams.
+- When speed validation runs, compare `ocr_displacement_m` with `travel_limit_m`
+  over `fix_interval_s` since the last accepted fix. A failed speed check sets
+  `reason` to `telemetry_speed`. Unavailable fields are null. Zero is a valid reading.
+
+Use `python tools/replay_beta_flight.py --help` to replay a JSONL recording
+offline with the relevant POIs and filter settings. Without a high-rate
+instrument trace, the tool interpolates speed between recorded samples.
 
 ---
 
@@ -35,8 +83,8 @@ SpaceDrive continuously reads coordinates from the third text line of the game's
 ## Features
 
 ### Robust OCR reading
-- **NCC-first** glyph classifier (pure NumPy template matching, or ONNX `TinyGlyphCNN`) runs once per frame on the CLAHE-enhanced grayscale. Segmentation is performed on a binary `otsu` pass (reliable bounding boxes); classification is performed on the gradient-rich grayscale (preserves fine character detail).
-- **Tesseract OEM3 fallback** on 2 binary thresholding passes (Otsu / adaptive) in parallel, used for zone names and metadata. Skipped entirely once NCC reconstructs coordinates.
+- **Hybrid OCR** identifies characters with the bundled ONNX `TinyGlyphCNN` model or NCC template matching. It locates glyphs on the Otsu image and classifies them on the enhanced grayscale image.
+- **Tesseract** reads the navigation row using parallel Otsu and adaptive passes, plus a white-text pass when available. Hybrid mode skips this step when the glyph stage recovers both coordinates and zone. Full-text mode uses Tesseract alone.
 - **Strict 3-4 decimal regex**: rejects degraded readings that caused ~17 m errors on saved POIs.
 - **Post-OCR normalization**: fixes common artifacts (`Pos:_`, variants `lkm/Km/kn`, parasitic underscores).
 - **Capture region**: width and height scale independently with the capture
@@ -44,11 +92,12 @@ SpaceDrive continuously reads coordinates from the third text line of the game's
   1200x120 px at 3840x2160). The region starts at the top edge and reaches
   the right edge so trailing HUD units remain visible. Screenshot test mode
   uses the same geometry unless a custom crop is set.
-- **Navigation line**: OCR isolates the third physical text row from the top
-  (counting CamDir as the first row) before running any recognition engine.
-  Zone names are unrestricted; meters and kilometers are converted per axis.
-  If the third row cannot be located, no coordinates are returned. Root and
-  SolarSystem frames remain excluded. The cyan frame outlines the full capture.
+- **Navigation line**: SpaceDrive looks for the matching coordinates on the
+  SolarSystem and Root rows and reads the local row directly above them.
+  This accounts for a Client header or an interior vehicle row. Short legacy
+  captures retain the third-row fallback. SpaceDrive rejects meter-only
+  vehicle rows with long instance IDs and converts units per axis.
+  The cyan frame outlines the full capture.
 - **Capture display**: choose **Options → General → Star Citizen display**, then
   save to switch the capture monitor without restarting. The default follows the
   primary display. Explicit choices are remembered by display identity rather
@@ -92,9 +141,9 @@ SpaceDrive continuously reads coordinates from the third text line of the game's
 3. The wizard installs SpaceDrive into `C:\Program Files\SpaceDrive\`. If Tesseract OCR is not already present, it is automatically downloaded from UB-Mannheim and installed silently — no extra step on your side.
 4. Launch *SpaceDrive GPS* from the Start menu.
 
-Tesseract + the ONNX glyph classifier work out of the box. **PaddleOCR** (CPU / GPU / Blackwell) is optional and can be added later from *Options → Manage engines…*; the Engine Manager will also auto-download Python 3.12 if your machine doesn't have it.
+SpaceDrive 2.0 uses Tesseract for text recognition. The installer includes the ONNX glyph classifier and NCC templates. Choose **Options → OCR** to adjust the recognition mode.
 
-User data (POIs, log, optional sidecar venvs) lives in `%LOCALAPPDATA%\SpaceDrive\` so it survives future installs.
+On the first launch after an upgrade, older profiles automatically switch to Tesseract for text recognition. Your other settings, POIs and logs stay in `%LOCALAPPDATA%\SpaceDrive\`.
 
 Requirements: Windows 10 / 11 (x64), internet during installation, ~150 MB of disk.
 
@@ -105,7 +154,6 @@ For contributors who want to run from a checkout instead of the installer.
 Prerequisites:
 - **Python 3.10–3.14** ([python.org](https://www.python.org/downloads/) — check "Add to PATH" at installation)
 - **Tesseract OCR** ([UB-Mannheim build for Windows](https://github.com/UB-Mannheim/tesseract/wiki)) installed to `C:\Program Files\Tesseract-OCR\` (auto-detected)
-- Optional **PaddleOCR**: installed on demand from *Options → Manage engines…* into a dedicated `.venv-paddle/` (Python 3.12) — see [`docs/BUILD.md`](docs/BUILD.md) for details
 
 ```powershell
 git clone https://github.com/Bigeldoth/sc-gps-47.git
@@ -172,12 +220,11 @@ Shortcuts are reconfigurable via `Shift+F2`.
 
 | Section | Key | Default value | Description |
 |---|---|---|---|
-| `[OCR]` | `text_engine` | `tesseract` | `tesseract` or `paddle`. PaddleOCR is more accurate on the HUD font but heavier — installable on demand from the Options dialog. |
-| `[OCR]` | `pipeline_mode` | `hybrid` | `hybrid` = NCC/ONNX glyph stage + text engine fallback (fast). `full_text` = skip glyphs and run the text engine alone. |
-| `[OCR]` | `paddle_device` | `cpu` | `cpu` or `gpu`. GPU requires a CUDA-enabled `paddlepaddle-gpu` build; the Options dialog disables this when no CUDA runtime is detected. |
-| `[OCR]` | `paddle_model_dir` | *(empty)* | Path to a fine-tuned PaddleOCR recognition model (see [tools/train_paddle.py](tools/train_paddle.py)). Empty → use the official PP-OCRv4 weights. |
-| `[OCR]` | `scan_interval_ms` | `50` | Interval between two captures (ms) |
-| `[Logging]` | `level` | `DEBUG` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `[OCR]` | `tesseract_path` | *(empty)* | Leave blank for automatic detection or enter the path to `tesseract.exe`. |
+| `[OCR]` | `pipeline_mode` | `hybrid` | `hybrid` uses glyph recognition with Tesseract fallback. `full_text` runs Tesseract alone. |
+| `[OCR]` | `glyph_engine` | `onnx` | In hybrid mode, choose `onnx` for the bundled classifier or `ncc` for template matching. |
+| `[OCR]` | `scan_interval_ms` | `200` | Interval between two captures (ms) |
+| `[Logging]` | `level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `[Debug]` | `save_ocr_images` | `False` | Saves preprocessed images (`debug_capture_*.png`) on each scan |
 
 ---
@@ -191,8 +238,8 @@ Shortcuts are reconfigurable via `Shift+F2`.
 └────────┬─────────┘
          ▼
 ┌──────────────────┐
-│ OCRProcessor     │  NCC-first: segment on Otsu, classify on enhanced grayscale
-│ (ocr.py)         │  → Tesseract fallback only for labels NCC can't reconstruct
+│ OCRProcessor     │  Hybrid: ONNX or NCC glyph recognition, then Tesseract if needed
+│ (ocr.py)         │  Full text: Tesseract alone
 └────────┬─────────┘  → strict Pos regex + range validation
          ▼
 ┌──────────────────┐
@@ -216,7 +263,7 @@ Shortcuts are reconfigurable via `Shift+F2`.
 - `HotkeyListener` (pynput) on its own thread → Qt signals with mandatory `QueuedConnection`.
 
 **Coordinate frame:**
-- SpaceDrive reads the **third HUD row's local coordinates** for POIs and
+- SpaceDrive reads the **local zone coordinates** for POIs and
   navigation. Its zone name no longer needs an `OOC_` prefix. The interior
   container row above and the Root/SolarSystem rows below are not coordinate sources.
 - The saved POI field `ooc` remains the zone identifier for compatibility.
@@ -231,7 +278,7 @@ SpaceDrive is **100% external**:
 - No DLL injection, hooks, or game file modification.
 - PyQt6 overlay is a standard Windows window, transparent to clicks.
 
-Star Citizen has used **Easy Anti-Cheat (EAC)** since November 2021. Any memory-reading-based solution (like Sanderling for EVE) would result in a ban. Our OCR approach is the only compatible path.
+Beta mode reads the official local telemetry stream. It sends no gameplay commands.
 
 ---
 

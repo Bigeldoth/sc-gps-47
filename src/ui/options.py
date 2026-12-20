@@ -2,30 +2,80 @@
 
 Tabbed dialog that surfaces the contents of config.ini:
   - General: capture display, scan interval, overlay opacity, status bar
-  - Navigation: arrival radius (in meters)
-  - OCR: text engine, glyph engine, ONNX confidence threshold
+  - Navigation: guidance mode, optional 3D arrow, arrival radius and filters
+  - OCR: Tesseract executable, glyph engine, ONNX confidence threshold
   - Debug: capture-area outline, image dumps, verbose logging, log level
   - Hotkeys: 4 global shortcuts
 """
 import logging
 import sys
-from pathlib import Path
 
 from PyQt6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QSlider, QPushButton, QTableWidget, QTableWidgetItem,
                              QHeaderView, QMessageBox, QKeySequenceEdit, QWidget,
                              QTabWidget, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-                             QFormLayout)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QUrl
+                             QFormLayout, QLineEdit, QScrollArea, QToolButton, QFileDialog)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QUrl, QEvent
 from PyQt6.QtGui import QDesktopServices, QFont, QIcon
 
 from app_paths import bundle_dir
 from capture_monitors import list_capture_monitors
+import flight_credentials
 
 logger = logging.getLogger(__name__)
 
 # Keep running workers alive independently of a dialog being closed or replaced.
 _BACKGROUND_TASKS = set()
+
+
+class PassphraseEdit(QLineEdit):
+    """Reveal only the text entered in this dialog, never the saved credential."""
+
+    def __init__(self):
+        super().__init__()
+        # Keep one extra character so an oversized paste fails validation
+        # instead of silently replacing a working credential with a prefix.
+        self.setMaxLength(129)
+        self.setAccessibleName("Game Telemetry Passphrase")
+        self.setPlaceholderText("Game Telemetry Passphrase")
+        self.setTextMargins(0, 0, 32, 0)
+        self.toggle = QToolButton(self)
+        self.toggle.setCheckable(True)
+        self.toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle.setIconSize(QSize(20, 20))
+        self.toggle.setFixedSize(30, 30)
+        self.toggle.setStyleSheet("""
+            QToolButton { background: transparent; border: none; border-radius: 6px; padding: 0; }
+            QToolButton:hover, QToolButton:focus { background: rgba(111,232,255,36); }
+        """)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.toggle.toggled.connect(self._set_revealed)
+        self.toggle.setEnabled(False)
+        self.textChanged.connect(self._on_text_changed)
+        self._set_revealed(False)
+
+    def _on_text_changed(self, text):
+        self.toggle.setEnabled(bool(text))
+        if not text:
+            self.mask()
+
+    def _set_revealed(self, visible):
+        self.setEchoMode(self.EchoMode.Normal if visible else self.EchoMode.Password)
+        label = "Hide passphrase" if visible else "Show passphrase"
+        self.toggle.setAccessibleName(label)
+        self.toggle.setToolTip(label)
+        icon = "eye-off.svg" if visible else "eye.svg"
+        self.toggle.setIcon(QIcon(str(bundle_dir() / "assets" / icon)))
+
+    def mask(self):
+        self.toggle.setChecked(False)
+
+    def hideEvent(self, event):
+        self.mask()
+        super().hideEvent(event)
 
 
 def retain_background_task(thread):
@@ -53,28 +103,6 @@ def request_background_tasks_stop():
         cancel = getattr(thread, "cancel", None)
         if callable(cancel):
             cancel()
-
-
-class _GpuProbeThread(QThread):
-    """Probes CUDA / paddle-GPU status off the UI thread.
-
-    The probe can spawn nvidia-smi and a sidecar-venv paddle import (~2.7 s
-    cold), so it must never run on the UI thread — otherwise the Options dialog
-    freezes for seconds on open. Results are memoised in engine_installer, so a
-    warm probe returns in ~5 ms.
-    """
-
-    done = pyqtSignal(bool, str, str)  # cuda_available, gpu_status, gpu_msg
-
-    def run(self):
-        cuda_available, gpu_status, gpu_msg = False, "no_gpu", ""
-        try:
-            from engine_installer import detect_cuda, detect_gpu_paddle_status
-            cuda_available = detect_cuda()
-            gpu_status, gpu_msg = detect_gpu_paddle_status()
-        except Exception:
-            logger.debug("GPU availability probe failed", exc_info=True)
-        self.done.emit(cuda_available, gpu_status, gpu_msg)
 
 
 class _UpdateCheckThread(QThread):
@@ -191,7 +219,7 @@ class _UpdateRecoveryThread(QThread):
 class OptionsWindow(QDialog):
     """Tabbed options dialog (dark MFD-style theme)."""
 
-    options_saved = pyqtSignal()
+    options_saved = pyqtSignal(bool)  # whether the stored game credential changed
     unlock_mfd_requested = pyqtSignal()
     reset_position_requested = pyqtSignal()
     shutdown_for_update_requested = pyqtSignal()
@@ -200,6 +228,8 @@ class OptionsWindow(QDialog):
         super().__init__(parent)
         self.config_manager = config_manager
         self.hotkey_listener = hotkey_listener
+        self._credential_state = "unknown"
+        self._passphrase_changed = False
         self._update_busy = False
         self._update_check_busy = False
         self._update_prepared = False
@@ -212,8 +242,7 @@ class OptionsWindow(QDialog):
         self.setWindowTitle("SpaceDrive GPS — Settings")
         self.setMinimumWidth(680)
         self.setMinimumHeight(530)
-        # Larger minimum height to accommodate expanded Advanced Mode
-        self.resize(680, 750)
+        self.resize(680, self._fit_height(750))
 
         self._apply_dark_theme()
         self._create_ui()
@@ -448,6 +477,64 @@ class OptionsWindow(QDialog):
     def _create_navigation_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
+        layout.addWidget(self._section_title("Guidance mode"))
+        self.navigation_mode = QComboBox()
+        self.navigation_mode.addItem("Live — Classic OCR", "live")
+        self.navigation_mode.addItem("Beta — OCR + Star Citizen telemetry", "beta")
+        layout.addWidget(self.navigation_mode)
+        self.game_settings = QWidget()
+        beta = QVBoxLayout(self.game_settings)
+        beta.setContentsMargins(0, 0, 0, 0)
+        beta.addWidget(self._hint(
+            "In Star Citizen, enable Game Telemetry under Options → Comms, FOIP, VR "
+            "& Head Tracking. Choose Local Only and keep the debug HUD on for coordinates. "
+            "SpaceDrive reads flight instruments locally and falls back to OCR."
+        ))
+        self.game_passphrase = PassphraseEdit()
+        beta.addWidget(self.game_passphrase)
+        self.game_status = self._hint("")
+        beta.addWidget(self.game_status)
+        self.set_game_status("unknown", "off")
+        beta.addWidget(self._section_title("3D guidance arrow"))
+        arrow_row = QHBoxLayout()
+        self.arrow_enabled_check = QCheckBox("Show arrow")
+        self.arrow_enabled_check.setAccessibleName("Show 3D guidance arrow")
+        arrow_row.addWidget(self.arrow_enabled_check)
+        arrow_row.addStretch()
+        self.arrow_locked_check = QCheckBox("Lock position")
+        arrow_row.addWidget(self.arrow_locked_check)
+        arrow_row.addStretch()
+        size_label = QLabel("Size")
+        self.arrow_scale_spin = QSpinBox()
+        self.arrow_scale_spin.setRange(50, 200)
+        self.arrow_scale_spin.setSingleStep(5)
+        self.arrow_scale_spin.setSuffix(" %")
+        self.arrow_scale_spin.setAccessibleName("Arrow size")
+        size_label.setBuddy(self.arrow_scale_spin)
+        arrow_row.addWidget(size_label)
+        arrow_row.addWidget(self.arrow_scale_spin)
+        arrow_row.addStretch()
+        self.arrow_recenter_button = QPushButton("Recenter")
+        self.arrow_recenter_button.setAutoDefault(False)
+        self.arrow_recenter_button.setCheckable(True)
+        self.arrow_recenter_button.setToolTip("Return to the bottom centre of the screen on save.")
+        self.arrow_recenter_button.toggled.connect(
+            lambda checked: self.arrow_recenter_button.setText("Recenter on save" if checked else "Recenter")
+        )
+        arrow_row.addWidget(self.arrow_recenter_button)
+        for control in (self.arrow_locked_check, size_label, self.arrow_scale_spin, self.arrow_recenter_button):
+            control.setEnabled(False)
+            self.arrow_enabled_check.toggled.connect(control.setEnabled)
+        beta.addLayout(arrow_row)
+        beta.addWidget(self._hint(
+            "Press GO on a surface POI. Look near the bottom centre. WAIT means no turn yet. "
+            "LOST holds the last turn. Drag to move the dial or lock it to pass clicks through."
+        ))
+        layout.addWidget(self.game_settings)
+        self.game_settings.hide()
+        self.navigation_mode.currentIndexChanged.connect(
+            lambda: self.game_settings.setVisible(self.navigation_mode.currentData() == "beta")
+        )
         layout.addWidget(self._section_title("Arrival Precision"))
 
         form = QFormLayout()
@@ -553,27 +640,44 @@ class OptionsWindow(QDialog):
 
         layout.addStretch()
         widget.setLayout(layout)
-        return widget
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidget(widget)
+        return scroll
 
     # ----- OCR tab -----
     def _create_ocr_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
-        layout.addWidget(self._section_title("OCR Engines"))
+        layout.addWidget(self._section_title("Tesseract OCR"))
+        path_row = QHBoxLayout()
+        self.tesseract_path_edit = QLineEdit()
+        self.tesseract_path_edit.setAccessibleName("Tesseract executable")
+        self.tesseract_path_edit.setPlaceholderText("Detect Tesseract automatically")
+        self.tesseract_path_edit.setClearButtonEnabled(True)
+        path_row.addWidget(self.tesseract_path_edit, 1)
+        self.locate_tesseract_button = QPushButton("Browse…")
+        self.locate_tesseract_button.clicked.connect(self._locate_tesseract)
+        path_row.addWidget(self.locate_tesseract_button)
+        layout.addLayout(path_row)
+        self.tesseract_status = self._hint("")
+        self.tesseract_status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.tesseract_status)
+        self.tesseract_path_edit.editingFinished.connect(self._refresh_tesseract_status)
+        self.tabs.currentChanged.connect(
+            lambda: self._refresh_tesseract_status() if self.tabs.currentWidget() is widget else None
+        )
+        self.download_tesseract_button = QPushButton("Download Tesseract for Windows")
+        self.download_tesseract_button.clicked.connect(self._download_tesseract)
+        layout.addWidget(self.download_tesseract_button, 0, Qt.AlignmentFlag.AlignLeft)
 
+        layout.addSpacing(10)
+        layout.addWidget(self._section_title("Coordinate recognition"))
         self._ocr_form = QFormLayout()
-
-        self.text_engine_combo = QComboBox()
-        self.text_engine_combo.addItems(["tesseract", "paddle"])
-        self._ocr_form.addRow("Text engine:", self.text_engine_combo)
-
         self.pipeline_mode_combo = QComboBox()
         self.pipeline_mode_combo.addItems(["hybrid", "full_text"])
         self._ocr_form.addRow("Pipeline mode:", self.pipeline_mode_combo)
-
-        self.paddle_device_combo = QComboBox()
-        self.paddle_device_combo.addItems(["cpu", "gpu"])
-        self._ocr_form.addRow("Paddle device:", self.paddle_device_combo)
 
         self.glyph_engine_combo = QComboBox()
         self.glyph_engine_combo.addItems(["ncc", "onnx"])
@@ -587,126 +691,47 @@ class OptionsWindow(QDialog):
 
         layout.addLayout(self._ocr_form)
 
-        self.text_engine_combo.currentIndexChanged.connect(self._update_engine_visibility)
+        self.pipeline_mode_combo.currentIndexChanged.connect(self._update_engine_visibility)
         self.glyph_engine_combo.currentIndexChanged.connect(self._update_engine_visibility)
-
-        # Engine management (install / detect Tesseract & Paddle).
-        button_row = QHBoxLayout()
-        self.manage_engines_button = QPushButton("Manage engines…")
-        self.manage_engines_button.clicked.connect(self._open_engine_manager)
-        button_row.addWidget(self.manage_engines_button)
-        button_row.addStretch()
-        layout.addLayout(button_row)
-
-        # Disable the GPU option if CUDA cannot be detected on this machine.
-        # Probed asynchronously so the dialog opens instantly (see
-        # _start_gpu_availability_probe); the GPU entry is greyed when it returns.
-        self._start_gpu_availability_probe()
-
         layout.addWidget(self._hint(
-            "Text engine = tesseract → fast, requires Tesseract-OCR installed.\n"
-            "Text engine = paddle → PaddleOCR (PP-OCRv4), pip-installable.\n"
-            "Pipeline mode = hybrid → NCC/ONNX glyphs first, text engine as "
-            "fallback for zone lines.\n"
-            "Pipeline mode = full_text → skip glyph stage, run the text engine "
-            "alone on the full HUD crop."
+            "Hybrid reads individual characters with ONNX or NCC and uses Tesseract to fill in missing data. "
+            "Full text uses Tesseract alone. Keep the HUD coordinates visible with r_DisplayInfo 2."
         ))
         layout.addStretch()
         widget.setLayout(layout)
         return widget
 
-    def _start_gpu_availability_probe(self):
-        """Kicks off the background CUDA/paddle-GPU probe.
-
-        Non-blocking: the GPU combo entry starts enabled (optimistic) and is
-        greyed by `_apply_gpu_status` once the probe finishes. Keeps a reference
-        to the thread so it isn't garbage-collected mid-run.
-        """
-        self._gpu_probe = retain_background_task(_GpuProbeThread())
-        self._gpu_probe.done.connect(self._apply_gpu_status)
-        self._gpu_probe.start()
-
-    def _apply_gpu_status(self, cuda_available, gpu_status, gpu_msg):
-        """Greys out the GPU choice when CUDA is missing or the local GPU is
-        too new for the current paddlepaddle build. Tristate-aware:
-          - 'ok'                     → GPU enabled
-          - 'needs_blackwell_wheel'  → GPU disabled, tooltip points at
-                                       Manage engines… → Migrate
-          - 'too_new' / 'no_gpu'     → GPU disabled, generic tooltip
-        """
-        gpu_index = self.paddle_device_combo.findText("gpu")
-        if gpu_index < 0:
-            return
-        model = self.paddle_device_combo.model()
-        item = model.item(gpu_index)
-
-        enable = cuda_available and gpu_status == "ok"
-        if item is not None:
-            item.setEnabled(enable)
-
-        if enable:
-            self.paddle_device_combo.setItemData(
-                gpu_index, "", Qt.ItemDataRole.ToolTipRole,
-            )
-            return
-
-        # GPU turned out unavailable — if it is the current selection, fall
-        # back to CPU (mirrors the saved-device handling in _load_current_values).
-        if self.paddle_device_combo.currentText() == "gpu":
-            cpu_idx = self.paddle_device_combo.findText("cpu")
-            if cpu_idx >= 0:
-                self.paddle_device_combo.setCurrentIndex(cpu_idx)
-
-        if gpu_status == "needs_blackwell_wheel":
-            tooltip = (
-                gpu_msg + "\n\nClick 'Manage engines…' → 'Migrate to Blackwell "
-                "wheel (cu129)' to enable GPU."
-            )
-        elif gpu_status == "too_new":
-            tooltip = gpu_msg
-        else:
-            tooltip = "CUDA runtime not detected on this machine"
-        self.paddle_device_combo.setItemData(
-            gpu_index, tooltip, Qt.ItemDataRole.ToolTipRole,
+    def _update_engine_visibility(self):
+        hybrid = self.pipeline_mode_combo.currentText() == "hybrid"
+        self._ocr_form.setRowVisible(self.glyph_engine_combo, hybrid)
+        self._ocr_form.setRowVisible(
+            self.onnx_threshold_spin, hybrid and self.glyph_engine_combo.currentText() == "onnx"
         )
 
-    def _update_engine_visibility(self):
-        """Show/hide OCR form rows and debug sections based on selected engines."""
-        is_paddle = self.text_engine_combo.currentText() == "paddle"
-        is_onnx = self.glyph_engine_combo.currentText() == "onnx"
+    def _refresh_tesseract_status(self):
+        """Show the same detection result as the OCR worker without running a binary."""
+        from ocr import resolve_tesseract_path
+        path = self.tesseract_path_edit.text().strip().strip('"')
+        resolved = resolve_tesseract_path(path)
+        if resolved:
+            self.tesseract_status.setText(f"Tesseract found at {resolved}")
+        else:
+            self.tesseract_status.setText("Tesseract not found. Install it or select the executable.")
+        self.download_tesseract_button.setVisible(not resolved and sys.platform == "win32")
 
-        # Paddle device row (OCR form)
-        lbl = self._ocr_form.labelForField(self.paddle_device_combo)
-        if lbl:
-            lbl.setVisible(is_paddle)
-        self.paddle_device_combo.setVisible(is_paddle)
+    def _locate_tesseract(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Locate Tesseract", self.tesseract_path_edit.text(),
+            "Tesseract executable (tesseract.exe tesseract)",
+        )
+        if path:
+            self.tesseract_path_edit.setText(path)
+            self._refresh_tesseract_status()
 
-        # ONNX confidence threshold row (OCR form)
-        lbl = self._ocr_form.labelForField(self.onnx_threshold_spin)
-        if lbl:
-            lbl.setVisible(is_onnx)
-        self.onnx_threshold_spin.setVisible(is_onnx)
+    def _download_tesseract(self):
+        if not QDesktopServices.openUrl(QUrl("https://github.com/UB-Mannheim/tesseract/wiki")):
+            QMessageBox.warning(self, "Tesseract", "Could not open the Tesseract download page.")
 
-        # PaddleOCR diagnostic section (Debug tab)
-        if hasattr(self, "_paddle_diag_widget"):
-            self._paddle_diag_widget.setVisible(is_paddle)
-
-    def _open_engine_manager(self):
-        try:
-            from ui.engine_manager import EngineManagerDialog
-        except ImportError as exc:
-            QMessageBox.warning(
-                self, "Engine manager",
-                f"Engine manager unavailable: {exc}",
-            )
-            return
-        dlg = EngineManagerDialog(self, config_manager=self.config_manager)
-        dlg.exec()
-        # Re-evaluate availability after the user may have installed/migrated
-        # (the manager cleared the detection cache, so this re-probes).
-        self._start_gpu_availability_probe()
-
-    # ----- Debug tab -----
     def _create_debug_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
@@ -742,151 +767,9 @@ class OptionsWindow(QDialog):
             "have an I/O cost — leave them off during normal play."
         ))
 
-        # ── PaddleOCR diagnostic (only shown when text_engine = paddle) ─
-        self._paddle_diag_widget = QWidget()
-        paddle_diag_layout = QVBoxLayout(self._paddle_diag_widget)
-        paddle_diag_layout.setContentsMargins(0, 12, 0, 0)
-        paddle_diag_layout.addWidget(self._section_title("PaddleOCR diagnostic"))
-        paddle_diag_layout.addWidget(self._hint(
-            "Captures N live HUD strips, runs paddle on each, and saves the "
-            "raw image + an annotated visualisation + a JSON / Markdown "
-            "summary under diagnostics/paddle/<timestamp>/. The summary is "
-            "designed to be shared back to Claude for targeted improvement."
-        ))
-        diag_row = QHBoxLayout()
-        diag_row.addWidget(QLabel("Max samples:"))
-        self.paddle_diag_samples_spin = QSpinBox()
-        self.paddle_diag_samples_spin.setRange(1, 500)
-        self.paddle_diag_samples_spin.setValue(20)
-        diag_row.addWidget(self.paddle_diag_samples_spin)
-        diag_row.addWidget(QLabel("Interval (ms):"))
-        self.paddle_diag_interval_spin = QSpinBox()
-        self.paddle_diag_interval_spin.setRange(0, 5000)
-        self.paddle_diag_interval_spin.setSingleStep(50)
-        self.paddle_diag_interval_spin.setValue(200)
-        diag_row.addWidget(self.paddle_diag_interval_spin)
-        self.run_paddle_diag_button = QPushButton("Run PaddleOCR diagnostic")
-        self.run_paddle_diag_button.clicked.connect(self._on_run_paddle_diagnostic)
-        diag_row.addWidget(self.run_paddle_diag_button)
-        diag_row.addStretch()
-        paddle_diag_layout.addLayout(diag_row)
-        layout.addWidget(self._paddle_diag_widget)
-
         layout.addStretch()
         widget.setLayout(layout)
         return widget
-
-    def _on_run_paddle_diagnostic(self):
-        """Spawns the diagnostic in a QThread with a progress dialog.
-
-        Output paths are predictable (diagnostics/paddle/<timestamp>/) so the
-        user can share them back; the result message offers to open the
-        folder directly.
-        """
-        try:
-            from paddle_diagnose import run_diagnostic
-            from engine_installer import detect_paddleocr
-        except Exception as exc:
-            QMessageBox.critical(
-                self, "Diagnostic", f"Could not import diagnostic: {exc}",
-            )
-            return
-
-        if not detect_paddleocr().installed:
-            QMessageBox.warning(
-                self, "Diagnostic",
-                "PaddleOCR is not installed in this Python environment.\n"
-                "Use Options → OCR → Manage engines… first.",
-            )
-            return
-
-        max_samples = self.paddle_diag_samples_spin.value()
-        interval_ms = self.paddle_diag_interval_spin.value()
-        device = self.config_manager.get_paddle_device()
-
-        from PyQt6.QtCore import QThread, pyqtSignal
-        from PyQt6.QtWidgets import QProgressDialog
-
-        progress = QProgressDialog(
-            "Initialising PaddleOCR…", "Cancel", 0, max_samples, self,
-        )
-        progress.setWindowTitle("PaddleOCR diagnostic")
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.show()
-
-        class _DiagWorker(QThread):
-            tick = pyqtSignal(int, int, str)
-            done = pyqtSignal(str, str)  # (out_dir, error)
-
-            def __init__(self, max_samples, interval_ms, device):
-                super().__init__()
-                self._max = max_samples
-                self._int = interval_ms
-                self._device = device
-                self._cancelled = False
-
-            def cancel(self):
-                self._cancelled = True
-
-            def _on_progress(self, i, n, msg):
-                self.tick.emit(i, n, msg)
-                # Return False to stop the loop when the user clicks Cancel.
-                return not self._cancelled
-
-            def run(self):
-                try:
-                    out_dir = run_diagnostic(
-                        max_samples=self._max,
-                        interval_ms=self._int,
-                        device=self._device,
-                        progress=self._on_progress,
-                    )
-                    self.done.emit(str(out_dir), "")
-                except Exception as exc:
-                    self.done.emit("", str(exc))
-
-        worker = _DiagWorker(max_samples, interval_ms, device)
-
-        def _on_tick(i, n, msg):
-            progress.setValue(i)
-            progress.setLabelText(msg)
-
-        def _on_done(out_dir, error):
-            progress.close()
-            self.run_paddle_diag_button.setEnabled(True)
-            if error:
-                QMessageBox.critical(
-                    self, "Diagnostic failed", error,
-                )
-                return
-            summary_path = Path(out_dir) / "summary.md"
-            text = (
-                f"Diagnostic complete.\n\nOutput:\n{out_dir}\n\n"
-                f"Share `summary.md` + the annotated PNGs with Claude to iterate."
-            )
-            msg = QMessageBox(self)
-            msg.setIcon(QMessageBox.Icon.Information)
-            msg.setWindowTitle("Diagnostic complete")
-            msg.setText(text)
-            open_btn = msg.addButton("Open folder", QMessageBox.ButtonRole.AcceptRole)
-            msg.addButton(QMessageBox.StandardButton.Close)
-            msg.exec()
-            if msg.clickedButton() is open_btn:
-                import os, subprocess, sys as _sys
-                if _sys.platform == "win32":
-                    os.startfile(out_dir)
-                else:
-                    subprocess.Popen(["xdg-open", out_dir])
-
-        progress.canceled.connect(worker.cancel)
-        worker.tick.connect(_on_tick)
-        worker.done.connect(_on_done)
-        # Keep a reference so the QThread isn't GC'd mid-run.
-        self._diag_worker = retain_background_task(worker)
-        self.run_paddle_diag_button.setEnabled(False)
-        worker.start()
 
     # ----- Hotkeys tab -----
     def _create_hotkey_tab(self):
@@ -1183,6 +1066,12 @@ class OptionsWindow(QDialog):
             return
         super().reject()
 
+    def changeEvent(self, event):
+        if (event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow()
+                and hasattr(self, "game_passphrase")):
+            self.game_passphrase.mask()
+        super().changeEvent(event)
+
     def closeEvent(self, event):
         if self._update_busy or self._update_prepared:
             event.ignore()
@@ -1208,6 +1097,11 @@ class OptionsWindow(QDialog):
         self.compact_mode_check.setChecked(self._cfg_bool('Overlay', 'compact_mode', False))
 
         # Navigation
+        self.navigation_mode.setCurrentIndex(1 if cfg.use_game_telemetry() else 0)
+        self.arrow_enabled_check.setChecked(cfg.get_arrow_enabled())
+        self.arrow_locked_check.setChecked(cfg.get_arrow_locked())
+        self.arrow_scale_spin.setValue(cfg.get_arrow_scale())
+        self.arrow_recenter_button.setChecked(False)
         self.arrival_radius_spin.setValue(int(round(cfg.get_arrival_radius_m())))
         self.kalman_max_speed_spin.setValue(cfg.get_kalman_max_speed_km_s())
         self.kalman_sigma_a_spin.setValue(cfg.get_kalman_sigma_a())
@@ -1216,25 +1110,11 @@ class OptionsWindow(QDialog):
         self.kalman_coast_s_spin.setValue(cfg.get_kalman_coast_s())
 
         # OCR
-        engine = cfg.get_ocr_engine()
-        idx = self.text_engine_combo.findText(engine)
-        if idx >= 0:
-            self.text_engine_combo.setCurrentIndex(idx)
+        self.tesseract_path_edit.setText(cfg.get_tesseract_path())
         mode = cfg.get_pipeline_mode()
         idx = self.pipeline_mode_combo.findText(mode)
         if idx >= 0:
             self.pipeline_mode_combo.setCurrentIndex(idx)
-        device = cfg.get_paddle_device()
-        idx = self.paddle_device_combo.findText(device)
-        if idx >= 0:
-            # If the saved device is GPU but it has been disabled, fall back to CPU.
-            model = self.paddle_device_combo.model()
-            item = model.item(idx)
-            if item is not None and not item.isEnabled():
-                cpu_idx = self.paddle_device_combo.findText("cpu")
-                self.paddle_device_combo.setCurrentIndex(cpu_idx if cpu_idx >= 0 else 0)
-            else:
-                self.paddle_device_combo.setCurrentIndex(idx)
         glyph = cfg.get_glyph_engine()
         idx = self.glyph_engine_combo.findText(glyph)
         if idx >= 0:
@@ -1305,12 +1185,17 @@ class OptionsWindow(QDialog):
         # Schedule window resize after layout update
         QTimer.singleShot(100, self._resize_window)
 
+    def _fit_height(self, preferred):
+        # Leave room for the native title bar on scaled displays. The
+        # Navigation tab scrolls independently so Save stays in reach.
+        return min(preferred, self.screen().availableGeometry().height() - 48)
+
     def _resize_window(self):
         """Resize window to fit content after Advanced Mode toggle."""
         # Get the tabs widget's size hint
         self.tabs.adjustSize()
         # Resize the dialog with some padding
-        self.resize(self.width(), self.tabs.sizeHint().height() + 120)
+        self.resize(self.width(), self._fit_height(self.tabs.sizeHint().height() + 120))
 
     def _cfg_bool(self, section, option, default):
         raw = self.config_manager.get(section, option, fallback=str(default))
@@ -1332,9 +1217,66 @@ class OptionsWindow(QDialog):
                 action_item.setText(new_hotkey)
                 logger.info(f"Hotkey modified: {action} -> {new_hotkey}")
 
+    def set_game_status(self, credential_state, status):
+        """Only non-sensitive state crosses from the overlay into Settings."""
+        self._credential_state = credential_state
+        placeholder = "Game Telemetry Passphrase"
+        if credential_state == "saved":
+            placeholder = "Saved in Windows — leave blank to keep"
+            message = {
+                "connected": "Telemetry connected. Enter a new passphrase only to replace the saved one.",
+                "connecting": "Connecting to Star Citizen with your saved passphrase…",
+                "unavailable": "Waiting for Star Citizen. SpaceDrive will reconnect automatically.",
+                "stale": "Telemetry paused. SpaceDrive will reconnect automatically.",
+                "unauthenticated": "Star Citizen rejected the saved passphrase. Check the value in the game.",
+                "error": "Telemetry stopped. Save to retry with the saved passphrase.",
+            }.get(status, "SpaceDrive will use your saved passphrase when you save.")
+        elif credential_state == "missing":
+            message = "No passphrase saved. Enter it once to save it in Windows Credential Manager."
+        elif credential_state == "unavailable":
+            message = "Could not read Windows Credential Manager. Save to retry."
+        else:
+            message = "Enter your passphrase or leave blank to reuse one saved in Windows Credential Manager."
+        self.game_passphrase.setPlaceholderText(placeholder)
+        self.game_status.setText(message)
+
+    def _save_game_passphrase(self):
+        secret = self.game_passphrase.text()
+        if secret:
+            if len(secret) > 128 or not secret.strip() or not secret.isascii() or not secret.isprintable():
+                QMessageBox.warning(self, "Game telemetry",
+                                    "Use the game's printable ASCII passphrase (1–128 characters).")
+                return False
+            if self._credential_state == "saved" and secret == flight_credentials.load_passphrase():
+                return True
+            if not flight_credentials.save_passphrase(secret):
+                QMessageBox.warning(self, "Game telemetry",
+                                    "Could not save and verify the passphrase in Windows Credential Manager.")
+                return False
+            self._passphrase_changed = True
+            return True
+        if self._credential_state == "saved":
+            return True
+        saved = flight_credentials.load_passphrase()
+        if saved:
+            return True
+        if saved is None:
+            QMessageBox.warning(self, "Game telemetry", "Could not read Windows Credential Manager. Try again.")
+        else:
+            QMessageBox.warning(self, "Game telemetry", "Enter your Game Telemetry Passphrase.")
+        return False
+
     def _save_and_close(self):
         try:
+            self.game_passphrase.mask()
             cfg = self.config_manager
+            mode = self.navigation_mode.currentData()
+            if mode == "beta" and not self._save_game_passphrase():
+                self.tabs.setCurrentIndex(1)
+                self.game_passphrase.setFocus()
+                return
+            self.game_passphrase.clear()
+            self._set_cfg('Navigation', 'mode', mode)
 
             cfg.set_check_on_startup(self.check_updates_on_startup.isChecked())
 
@@ -1346,6 +1288,12 @@ class OptionsWindow(QDialog):
             self._set_cfg('Overlay', 'compact_mode', self.compact_mode_check.isChecked())
 
             # Navigation
+            if mode == "beta":
+                self._set_cfg('Navigation', 'arrow_enabled', self.arrow_enabled_check.isChecked())
+                self._set_cfg('Navigation', 'arrow_locked', self.arrow_locked_check.isChecked())
+                self._set_cfg('Navigation', 'arrow_scale', self.arrow_scale_spin.value())
+                if self.arrow_recenter_button.isChecked():
+                    cfg.set_arrow_position(None, None, save=False)
             cfg.set_arrival_radius_m(self.arrival_radius_spin.value())
             cfg.set_kalman_max_speed_km_s(self.kalman_max_speed_spin.value())
             cfg.set_kalman_sigma_a(self.kalman_sigma_a_spin.value())
@@ -1354,9 +1302,8 @@ class OptionsWindow(QDialog):
             cfg.set_kalman_coast_s(self.kalman_coast_s_spin.value())
 
             # OCR
-            cfg.set_ocr_engine(self.text_engine_combo.currentText())
+            cfg.set_tesseract_path(self.tesseract_path_edit.text())
             cfg.set_pipeline_mode(self.pipeline_mode_combo.currentText())
-            cfg.set_paddle_device(self.paddle_device_combo.currentText())
             cfg.set_glyph_engine(self.glyph_engine_combo.currentText())
             self._set_cfg('OCR', 'onnx_confidence_threshold', f"{self.onnx_threshold_spin.value():.2f}")
 
@@ -1377,15 +1324,16 @@ class OptionsWindow(QDialog):
 
             if cfg.save():
                 logger.info("Configuration saved successfully")
-                self.options_saved.emit()
+                self.options_saved.emit(self._passphrase_changed)
                 QMessageBox.information(self, "Success",
                                         "Settings have been saved successfully.")
                 self.accept()
             else:
                 QMessageBox.warning(self, "Error", "Failed to save configuration.")
-        except Exception as e:
-            logger.error(f"Error saving options: {e}")
-            QMessageBox.critical(self, "Error", f"An error occurred: {e}")
+        except Exception as exc:
+            # A credential provider may include input data in its error text.
+            logger.error("Error saving options (%s)", type(exc).__name__)
+            QMessageBox.critical(self, "Error", "Could not save settings. Check the log and try again.")
 
 
 class HotkeyEditDialog(QDialog):

@@ -72,7 +72,6 @@ def backend(isolated_paths, monkeypatch):
 @pytest.fixture
 def window(app, backend, monkeypatch):
     monkeypatch.setattr(options, "list_capture_monitors", lambda: [])
-    monkeypatch.setattr(options.OptionsWindow, "_start_gpu_availability_probe", lambda self: None)
     monkeypatch.setattr(options.OptionsWindow, "_get_current_app_version", lambda self: "v1.0.0")
     cfg = ConfigManager()
     hotkeys = SimpleNamespace(update_hotkey=lambda *args: None)

@@ -3,25 +3,19 @@
 For each frame of each input video:
 
 1. Crop the top-right HUD strip.
-2. Apply the same preprocessing the live runtime does
-   (channel isolation + x3 upscale + CLAHE + Otsu).
+2. Isolate the HUD channel, flatten the background and apply Otsu.
 3. Split into horizontal text bands with ``OCRProcessor._find_text_rows``.
 4. For each band, segment glyphs (``find_glyph_regions``) and classify them
    with the ``TinyGlyphCNN`` ONNX model.
-5. Keep rows where:
-     - At least N glyphs are classified with confidence >= --min-confidence
-     - The reconstructed digit string (after a virtual ``Pos: `` prefix)
-       matches our strict Pos regex (3-4 decimal places per coord, ``km``
-       suffixes).
+5. Keep coordinate triples matching the runtime parser. When the classifier
+   misses the navigation row, use Tesseract character boxes if installed.
 6. Crop the row image from the first confidently-classified glyph onwards
    (skips the alphabetic ``Zone: ...Pos:`` prefix that the ONNX vocabulary
    can't validate) and write a ``<stem>.png`` + ``<stem>.gt.txt`` pair
    ready for ``tools/train_tesseract.py``.
 
-The resulting labels are character-exact on the digit portion (ONNX
-confidence floor guarantees that), so Tesseract LSTM training has a clean
-target. Run with several gameplay videos at once via ``--video v1.mp4 v2.mp4 ...``
-or ``--videos-dir <dir>``.
+Review the labels before training. Use --video v1.mp4 v2.mp4 or
+--videos-dir to process multiple captures.
 """
 from __future__ import annotations
 
@@ -32,20 +26,19 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+import pytesseract
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from capture import UPSCALE_FACTOR  # noqa: E402
-from sc_ocr.preprocess import isolate_channel  # noqa: E402
+from capture import UPSCALE_FACTOR, _BG_FLATTEN_KERNEL_PX, capture_region  # noqa: E402
+from sc_ocr.preprocess import flatten_background, isolate_channel  # noqa: E402
 from sc_ocr.segment import find_glyph_regions  # noqa: E402
 from sc_ocr.templates import TemplateLibrary  # noqa: E402
 from sc_ocr.onnx_classifier import ONNXGlyphClassifier  # noqa: E402
-from ocr import OCRProcessor, _RE_POS, _normalize_ooc_line  # noqa: E402
+from ocr import OCRProcessor, _RE_POS, _build_tesseract_config, resolve_tesseract_path  # noqa: E402
 
 logger = logging.getLogger(__name__)
-
-HUD_W, HUD_H = 600, 45
 
 
 def _preprocess(hud_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -55,9 +48,32 @@ def _preprocess(hud_bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
                          interpolation=cv2.INTER_LINEAR)
     clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
     enhanced = clahe.apply(channel)
-    _, otsu = cv2.threshold(enhanced, 0, 255,
+    flat = flatten_background(channel, _BG_FLATTEN_KERNEL_PX)
+    _, otsu = cv2.threshold(flat, 0, 255,
                             cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     return otsu, enhanced
+
+
+def _coordinate_label(match) -> str:
+    # Each axis has mutually exclusive km and m captures. The numeric
+    # image crop starts after the HUD label, so omit the virtual Pos prefix.
+    return " ".join(
+        f"{match.group(i)}km" if match.group(i) is not None else f"{match.group(i + 1)}m"
+        for i in (1, 3, 5)
+    )
+
+
+def _tesseract_row(row, config):
+    """Keep character indices aligned with the boxes to crop off the zone."""
+    boxes = [line.split() for line in pytesseract.image_to_boxes(
+        row, lang="eng", config=config,
+    ).splitlines() if line.strip()]
+    text = "".join(box[0] for box in boxes).replace("_", " ")
+    match = _RE_POS.search(text)
+    if not match or text[match.end():].strip():
+        return None
+    start = match.start(1) if match.group(1) is not None else match.start(2)
+    return _coordinate_label(match), int(boxes[start][1])
 
 
 def _label_row(
@@ -123,16 +139,11 @@ def _label_row(
         prev_x_end = g["x"] + g["w"]
     reconstructed = "".join(chars).strip()
     # Virtual prefix so the existing _RE_POS regex matches.
-    normalized = _normalize_ooc_line("Pos: " + reconstructed)
-    m = _RE_POS.search(normalized)
+    m = _RE_POS.fullmatch("Pos: " + reconstructed)
     if not m:
         return None
 
-    x_s, y_s, z_s = m.group(1), m.group(2), m.group(3)
-    # Canonical form: `Pos:<x>km <y>km <z>km` — no Zone prefix, no Microtech
-    # blah-blah; Tesseract only has to learn the digit grammar.
-    label = f"Pos:{x_s}km {y_s}km {z_s}km"
-    return label, first_x
+    return _coordinate_label(m), first_x
 
 
 def build_dataset(
@@ -151,6 +162,10 @@ def build_dataset(
         confidence_threshold=min_confidence,
     )
     template_lib = TemplateLibrary()  # required by classify_batch signature
+    executable = resolve_tesseract_path()
+    if executable:
+        pytesseract.pytesseract.tesseract_cmd = executable
+        tess_config = _build_tesseract_config()
 
     pairs_log = output_dir / "ncc_pairs.tsv"
     written_stems: list[str] = []
@@ -187,11 +202,13 @@ def build_dataset(
                 if not ok or frame is None:
                     break
                 fh, fw = frame.shape[:2]
-                hud = frame[:HUD_H, max(0, fw - HUD_W):]
+                region = capture_region(fw, fh)
+                hud = frame[:region["height"], region["left"]:]
                 otsu, enhanced = _preprocess(hud)
                 bands = OCRProcessor._find_text_rows(otsu)
+                navigation_row = OCRProcessor._navigation_row_index(otsu, bands)
                 for row_i, (y0, y1) in enumerate(bands):
-                    pad = 4
+                    pad = max(4, round((y1 - y0) / 6))
                     yA = max(0, y0 - pad)
                     yB = min(otsu.shape[0], y1 + pad)
                     row_otsu = otsu[yA:yB]
@@ -199,6 +216,10 @@ def build_dataset(
                     # Re-base glyph y to the row crop (find_glyph_regions
                     # returns global y but we just sliced — pass the crop).
                     result = _label_row(row_otsu, row_enh, classifier, template_lib)
+                    if result is None and executable and row_i == navigation_row:
+                        # Use the same inter-row padding as the live HUD.
+                        row_otsu = OCRProcessor._navigation_row_images({"otsu": otsu})["otsu"]
+                        result = _tesseract_row(row_otsu, tess_config)
                     if result is None:
                         continue
                     label, first_x = result

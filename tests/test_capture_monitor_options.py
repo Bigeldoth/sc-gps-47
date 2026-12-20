@@ -11,6 +11,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
 
 import app_paths
 from config_manager import ConfigManager
@@ -39,7 +41,6 @@ def window_factory(app, tmp_path, monkeypatch):
     monkeypatch.setattr(app_paths, "bundle_dir", lambda: bundle)
     monkeypatch.setattr(app_paths, "user_data_dir", lambda: user)
     monkeypatch.setattr(options, "list_capture_monitors", lambda: list(DISPLAYS))
-    monkeypatch.setattr(options.OptionsWindow, "_start_gpu_availability_probe", lambda self: None)
     monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
     windows = []
 
@@ -58,6 +59,144 @@ def window_factory(app, tmp_path, monkeypatch):
         window.close()
         window.deleteLater()
     app.processEvents()
+
+
+def test_eye_only_reveals_typed_text_and_resets_on_tab_or_mode_change(window_factory, monkeypatch):
+    def forbid_read():
+        pytest.fail("The eye button must never read the Windows credential")
+
+    monkeypatch.setattr(options.flight_credentials, "load_passphrase", forbid_read)
+    window = window_factory()
+    window.show()
+    window.tabs.setCurrentIndex(1)
+    window.navigation_mode.setCurrentIndex(window.navigation_mode.findData("beta"))
+    field = window.game_passphrase
+    field.setText("test-phrase")
+    assert field.echoMode() == field.EchoMode.Password
+    assert not field.toggle.icon().isNull()
+    QTest.mouseClick(field.toggle, Qt.MouseButton.LeftButton)
+    assert field.displayText() == "test-phrase"
+    assert field.toggle.accessibleName() == "Hide passphrase"
+    assert not field.toggle.icon().isNull()
+    QTest.mouseClick(field.toggle, Qt.MouseButton.LeftButton)
+    assert field.displayText() != field.text()
+    field.toggle.click()
+    window.tabs.setCurrentIndex(0)
+    window.tabs.setCurrentIndex(1)
+    assert field.echoMode() == field.EchoMode.Password
+    field.toggle.click()
+    window.navigation_mode.setCurrentIndex(0)
+    window.navigation_mode.setCurrentIndex(1)
+    assert field.echoMode() == field.EchoMode.Password
+    assert field.text() == "test-phrase"
+
+
+def test_failed_save_remasks_typed_secret(window_factory, monkeypatch):
+    window = window_factory()
+    window.navigation_mode.setCurrentIndex(1)
+    field = window.game_passphrase
+    field.setText("fixture")
+    field.toggle.click()
+    monkeypatch.setattr(options.flight_credentials, "save_passphrase", lambda value: False)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    window._save_and_close()
+    assert field.echoMode() == field.EchoMode.Password
+    assert field.text() == "fixture"
+    assert not ConfigManager().use_game_telemetry()
+
+
+def test_saved_passphrase_is_reused_without_reading_or_filling_the_field(window_factory, monkeypatch):
+    def forbid(*args):
+        pytest.fail("A normal settings save must leave the vault alone")
+
+    monkeypatch.setattr(options.flight_credentials, "load_passphrase", forbid)
+    monkeypatch.setattr(options.flight_credentials, "save_passphrase", forbid)
+    window = window_factory()
+    window.navigation_mode.setCurrentIndex(1)
+    window.set_game_status("saved", "connected")
+    field = window.game_passphrase
+    assert "Saved in Windows" in field.placeholderText()
+    assert "connected" in window.game_status.text()
+    assert not field.text() and not field.toggle.isEnabled()
+    field.setText("temporary")
+    field.toggle.click()
+    field.clear()
+    assert not field.toggle.isChecked() and not field.toggle.isEnabled()
+    window.set_game_status("saved", "unauthenticated")
+    assert "rejected" in window.game_status.text()
+    assert "Saved in Windows" in field.placeholderText()
+    window.set_game_status("saved", "connected")
+    changed = []
+    window.options_saved.connect(changed.append)
+    window.arrow_enabled_check.setChecked(True)
+    window._save_and_close()
+    assert changed == [False]
+    assert ConfigManager().get_arrow_enabled()
+
+
+@pytest.mark.parametrize("typed,changed", [("same", False), ("replacement", True)])
+def test_only_new_passphrase_requests_reconnect(window_factory, monkeypatch, typed, changed):
+    monkeypatch.setattr(options.flight_credentials, "load_passphrase", lambda: "same")
+    writes, signals = [], []
+    monkeypatch.setattr(options.flight_credentials, "save_passphrase", lambda v: writes.append(v) or True)
+    window = window_factory()
+    window.navigation_mode.setCurrentIndex(1)
+    window.set_game_status("saved", "connected")
+    window.options_saved.connect(signals.append)
+    window.game_passphrase.setText(typed)
+    window._save_and_close()
+    assert writes == ([typed] if changed else [])
+    assert signals == [changed]
+    assert not window.game_passphrase.text()
+
+
+def test_oversized_paste_cannot_replace_the_saved_passphrase(window_factory, monkeypatch):
+    monkeypatch.setattr(options.flight_credentials, "save_passphrase", lambda _: pytest.fail("vault write"))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: warnings.append(args[2]))
+    window = window_factory()
+    window.navigation_mode.setCurrentIndex(1)
+    window.set_game_status("saved", "connected")
+    window.game_passphrase.setText("a" * 160)
+    window._save_and_close()
+    assert len(warnings) == 1 and "128" in warnings[0]
+    assert not ConfigManager().use_game_telemetry()
+
+
+def test_vault_exception_cannot_expose_user_input(window_factory, monkeypatch, caplog):
+    def fail(value):
+        raise RuntimeError(value)
+
+    errors = []
+    monkeypatch.setattr(options.flight_credentials, "save_passphrase", fail)
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: errors.append(args[2]))
+    window = window_factory()
+    window.navigation_mode.setCurrentIndex(1)
+    window.game_passphrase.setText("sensitive-placeholder")
+    window._save_and_close()
+    assert errors and "sensitive-placeholder" not in errors[0]
+    assert "sensitive-placeholder" not in caplog.text
+
+
+def test_beta_mode_persists_without_storing_the_passphrase(window_factory, monkeypatch, tmp_path):
+    window = window_factory()
+    assert window.navigation_mode.currentData() == "live"
+    saved = []
+    monkeypatch.setattr(options.flight_credentials, "save_passphrase", lambda key: saved.append(key) or True)
+    window.navigation_mode.setCurrentIndex(window.navigation_mode.findData("beta"))
+    assert not window.game_settings.isHidden()
+    window.game_passphrase.setText("test-token-for-local-fixture")
+    window._save_and_close()
+    assert saved == ["test-token-for-local-fixture"]
+    assert not window.game_passphrase.text()
+    assert ConfigManager().use_game_telemetry()
+    assert saved[0] not in (tmp_path / "user/config.ini").read_text(encoding="utf-8")
+    reopened = window_factory()
+    assert reopened.navigation_mode.currentData() == "beta"
+    assert not reopened.game_passphrase.text()
+    reopened.navigation_mode.setCurrentIndex(0)
+    reopened._save_and_close()
+    assert not ConfigManager().use_game_telemetry()
 
 
 def test_manual_display_choice_is_available_with_debug_disabled_and_persists(window_factory):

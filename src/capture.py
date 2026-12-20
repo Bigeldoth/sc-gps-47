@@ -26,9 +26,7 @@ Pipeline :
                              tophat-flattened, so the trained classifier's input
                              distribution is unchanged.
        - raw               : original BGR crop straight from mss (or test file)
-                             before any channel isolation or thresholding. Used
-                             by full-image OCR engines (e.g. PaddleOCR) that
-                             prefer to run their own detection on natural images.
+                             for the optional native white-text pass in OCR.
 
 The previous `lum > 140 → invert grayscale` branch was removed: on real daylight
 frames it made OCR worse (inverting light-on-light still leaves the text in the
@@ -62,7 +60,7 @@ CAPTURE_REFERENCE_HEIGHT = 1080
 # of stroke thickness. Larger factors hurt latency without improving accuracy.
 #
 # This value is the single source of truth: every preprocessing pipeline
-# (runtime capture, Paddle adapter, training dataset builders, diagnostics)
+# (runtime capture, training dataset builders, diagnostics)
 # imports it from here so trained models always match runtime resolution.
 UPSCALE_FACTOR = 3
 
@@ -273,8 +271,7 @@ class ScreenCapture:
 
         images = {}
 
-        # Raw BGR crop (no preprocessing). Consumed by engines that run their
-        # own detection on natural images (e.g. PaddleOCR in full_text mode).
+        # Tesseract's white-text pass thresholds the original BGR pixels before scaling.
         images['raw'] = img
 
         # Binary passes operate on a white-tophat-flattened channel. This strips

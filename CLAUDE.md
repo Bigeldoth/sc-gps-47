@@ -11,7 +11,7 @@
 All new code, comments, docstrings, and documentation must be written in English.
 
 ## Window positioning — center + focus
-All dialog and secondary windows (Options, POI Manager, Engine Manager, Save POI dialog)
+All dialog and secondary windows (Options, POI Manager, Save POI dialog)
 **must open centered on the primary screen** and **receive focus immediately**.
 
 Rationale (user decision): Star Citizen is a flight sim where mouse movement controls
@@ -60,11 +60,8 @@ navigation guidance to user-defined POIs.
 
 ## Architecture
 - `src/main.py` — PyQt6 app, GPSOverlay + GPSWorker (QThread)
-- `src/ocr.py` — OCR pipeline: NCC-first on enhanced grayscale, text engine fallback (Tesseract or PaddleOCR), regex + consensus
-- `src/paddle_adapter.py` — thin client preserving the historical `recognize` / `recognize_detailed` API
-- `src/paddle_service.py` + `scripts/paddle_worker.py` — JSON IPC sidecar running PaddleOCR in `.venv-paddle/` (Python 3.12); lets the host app run on Python 3.10–3.14
-- `src/engine_installer.py` + `src/ui/engine_manager.py` — on-demand install of Paddle into `.venv-paddle/`, CUDA detection
-- `src/capture.py` — mss screen capture + channel isolation; emits 2 binary passes (otsu, adaptive) + CLAHE-enhanced grayscale + raw BGR crop (for Paddle's own detection net)
+- `src/ocr.py` — glyph classification and Tesseract text recognition with coordinate validation and multi-pass consensus
+- `src/capture.py` — mss screen capture, HUD channel isolation, thresholding and CLAHE preprocessing
 - `src/navigation.py` — bearing/distance calculations (SC coordinate frame: X-axis inverted)
 - `src/velocity_tracker.py` — per-axis constant-velocity Kalman filter (position + velocity); innovation gating rejects OCR misreads, predict-only coasting dead-reckons through dropouts
 - `src/config_manager.py` — config.ini R/W wrapper
@@ -85,11 +82,8 @@ Fallback: NCC template matching (NumPy, `data/templates/`).
 Toggle via `config.ini` → `[OCR] glyph_engine = onnx|ncc`.
 
 ## Text engine
-`[OCR] text_engine = tesseract|paddle`. Paddle is installed on demand from the
-Options dialog (Manage engines…) — it lives in a Python 3.12 sidecar venv
-(`.venv-paddle/`) and is invoked via JSON IPC, so the host app stays free to
-run on Python 3.10–3.14. `[OCR] pipeline_mode = hybrid|full_text` chooses
-between NCC/ONNX + text-engine fallback and a text-engine-only path.
+Tesseract reads HUD text. Set `[OCR] pipeline_mode = hybrid` for the glyph
+stage with ONNX or NCC, or `full_text` for Tesseract alone.
 
 ## Logging & debug
 - **All runtime logs live under `user_data_dir()/logs/`**: the application log
@@ -180,4 +174,4 @@ If unsure, always ask before pushing to `main`. The cost of asking is low; the c
 - `tools/dataset_builder.py` — auto-label glyphs from video/screen capture
 - `tools/dataset_synthetic.py` — generate synthetic glyphs from TTF fonts
 - `tools/train_model.py` — train TinyGlyphCNN + export ONNX
-- `tools/train_paddle.py` + `scripts/prepare_paddle_dataset.py` — fine-tune PP-OCRv4 recognition on a gameplay video
+- `tools/train_tesseract.py` + `scripts/build_tesseract_ncc_dataset.py` — prepare labelled rows and fine-tune Tesseract

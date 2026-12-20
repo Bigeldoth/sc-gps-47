@@ -203,17 +203,6 @@ QLineEdit::placeholder {
     color: #4F5965;
 }
 
-/* Terminal output (Engine Manager) */
-QTextEdit#terminal_output, QPlainTextEdit#terminal_output {
-    background-color: rgba(5, 8, 16, 200);
-    color: #B6C3CE;
-    border: 1px solid rgba(238, 243, 246, 15);
-    border-radius: 8px;
-    font-family: "Consolas", "Courier New", monospace;
-    font-size: 11px;
-    padding: 10px 12px;
-}
-
 /* ── SpinBox & DoubleSpinBox ─────────────────────────────────────────── */
 QSpinBox, QDoubleSpinBox {
     background-color: rgba(14, 18, 22, 180);
@@ -367,7 +356,7 @@ QRadioButton::indicator:hover {
     border-color: #19C28A;
 }
 
-/* ── ProgressBar (Engine Manager) ────────────────────────────────────── */
+/* ── ProgressBar (Updates) ────────────────────────────────────── */
 QProgressBar {
     background: rgba(238, 243, 246, 12);
     border: 1px solid rgba(238, 243, 246, 20);
