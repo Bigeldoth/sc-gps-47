@@ -44,6 +44,17 @@ def fix(t, x=0):
     return dict(x=x, y=500., z=0., ooc="Daymar", t_capture=t)
 
 
+def test_saving_beta_survives_credential_startup_failure(overlay, monkeypatch, caplog):
+    overlay.config_manager.config.set("Navigation", "mode", "beta")
+    monkeypatch.setattr(main, "load_passphrase", Mock(side_effect=ModuleNotFoundError("sensitive-placeholder")))
+    overlay._on_options_saved()
+    overlay._flight.stop.assert_called()
+    assert overlay.flight_label.text().startswith("OCR")
+    overlay._on_worker_result(fix(time.monotonic()))
+    assert overlay.current_data["x"] == 0
+    assert "sensitive-placeholder" not in caplog.text
+
+
 @pytest.fixture
 def records(overlay, tmp_path):
     log = tmp_path / "flight.jsonl"

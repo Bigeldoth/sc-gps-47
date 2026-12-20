@@ -57,6 +57,10 @@ a = Analysis(
         'google.protobuf.message_factory',
         'sc_telemetry',
         'win32cred',
+        # CredRead converts LastWritten via a dynamic import, even when
+        # callers only use CredentialBlob. Missing it aborts the Qt save slot.
+        'win32timezone',
+        'win32api',
         'certifi',  # CA bundle for HTTPS downloads from inside the bundle
         # First-party — make sure PyInstaller bundles them even if it
         # can't follow every dynamic import chain.

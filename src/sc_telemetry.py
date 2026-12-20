@@ -6,6 +6,7 @@ server's UTC clock. An epoch change invalidates any cached motion comparison.
 """
 import asyncio
 from dataclasses import dataclass
+import logging
 import math
 import threading
 import time
@@ -167,9 +168,10 @@ class TelemetryClient:
             asyncio.run(self._listen(passphrase))
         except asyncio.CancelledError:
             pass
-        except Exception:
+        except Exception as exc:
             # Optional dependency or transport failure: stay in OCR mode.
             # Never include RPC details, headers or the passphrase in logs.
+            logging.getLogger(__name__).error("Game telemetry worker stopped (%s)", type(exc).__name__)
             self._publish("error")
 
     async def _listen(self, passphrase):

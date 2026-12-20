@@ -36,6 +36,7 @@ import os
 import sys
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from app_paths import bundle_dir
 from sc_ocr.templates import TemplateLibrary
 from sc_ocr.segment import find_glyph_regions
 from sc_ocr.classify import classify_batch
@@ -622,7 +623,10 @@ class OCRProcessor:
         self._pool = ThreadPoolExecutor(max_workers=3)
 
         # Phase D: load the template library for NCC
-        self.template_lib = TemplateLibrary()
+        # The Windows launcher and the installer can use different working
+        # directories. Resolve bundled resources from PyInstaller's data root.
+        assets = bundle_dir()
+        self.template_lib = TemplateLibrary(str(assets / "data" / "templates"))
         if self.template_lib.has_templates():
             logger.info(f"NCC templates loaded: {self.template_lib.stats()}")
         else:
@@ -631,7 +635,8 @@ class OCRProcessor:
         # Glyph classifier selection (pure NumPy NCC or ONNX CNN)
         self.glyph_engine = glyph_engine.lower()
         self._glyph_classifier = self._build_glyph_classifier(
-            onnx_model_path, onnx_classes_path, onnx_confidence_threshold,
+            str(assets / onnx_model_path), str(assets / onnx_classes_path),
+            onnx_confidence_threshold,
         )
 
         # Frame dedup cache: avoids re-running Tesseract if the HUD has not changed.

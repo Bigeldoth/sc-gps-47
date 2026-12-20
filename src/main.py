@@ -753,6 +753,7 @@ class GPSOverlay(QMainWindow):
         self._POS_BUFFER_SIZE = 7
         self._flight = TelemetryClient()
         self._flight_epoch = None
+        self._last_flight_status = None
         self._last_raw_fix = None
         self._has_compass_correction = False
         self._beta = self.config_manager.use_game_telemetry()
@@ -1710,7 +1711,13 @@ class GPSOverlay(QMainWindow):
         self.flight_label.setVisible(self._beta)
         self._apply_compact_mode(self._compact_mode)
         if self._beta:
-            self._flight.start(load_passphrase())
+            try:
+                self._flight.start(load_passphrase())
+            except Exception as exc:
+                # Exceptions escaping a Qt slot terminate the Windows GUI.
+                # Keep OCR usable even when the optional transport fails.
+                logger.error("Telemetry startup failed (%s), using OCR", type(exc).__name__)
+                self._flight.stop()
             self._flight_timer.start(50)
         else:
             self._flight_timer.stop()
@@ -1733,9 +1740,14 @@ class GPSOverlay(QMainWindow):
         """Refresh heading independently of OCR, including rotations in place."""
         snapshot = self._flight.snapshot()
         sample = snapshot.samples[-1] if snapshot.samples else None
+        status = (snapshot.status, sample is not None)
+        if status != self._last_flight_status:
+            logger.info("Game telemetry: %s, flight instruments: %s", *status)
+            self._last_flight_status = status
         correction = None
         if sample is None:
             statuses = {
+                "off": "Telemetry unavailable" if self._beta else "Live",
                 "unauthenticated": "Check passphrase in Navigation",
                 "connecting": "Connecting to game",
                 "connected": "Waiting for flight instruments",

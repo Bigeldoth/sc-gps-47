@@ -36,7 +36,7 @@ def test_read_text_or_invalid_credential(vault, blob, expected):
     assert credentials.load_passphrase() == expected
 
 
-@pytest.mark.parametrize("error", [TypeError, OSError])
+@pytest.mark.parametrize("error", [TypeError, OSError, ModuleNotFoundError])
 def test_failure_never_exposes_credential(vault, caplog, error):
     phrase = "dummy-private-test"
     vault.CredWrite.side_effect = error(phrase)
