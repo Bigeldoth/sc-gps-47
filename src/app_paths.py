@@ -7,10 +7,9 @@ to that temp dir at runtime — which gets wiped on the next launch.
 
 This module centralises the path logic:
 
-  * `bundle_dir()`   — read-only assets shipped with the app (worker scripts,
-                       PS1 installers, ONNX model, templates). In dev that's
-                       the repo root; in bundle that's `sys._MEIPASS`.
-  * `user_data_dir()` — writable per-user data (sidecar venvs, user POIs,
+  * `bundle_dir()`   — read-only assets shipped with the app (update
+                       helper, ONNX model, templates).
+  * `user_data_dir()` — writable per-user data (user POIs,
                        logs, config overrides). In dev that's the repo root;
                        in bundle that's `%LOCALAPPDATA%\\SpaceDrive\\`.
 
@@ -48,7 +47,7 @@ def bundle_dir() -> Path:
 
 
 def user_data_dir() -> Path:
-    """Writable per-user app data — sidecar venvs, POIs, logs, overrides.
+    """Writable per-user app data — POIs, logs, overrides.
 
     Dev:    `<repo>/`           (so dev work keeps using the in-tree layout)
     Bundle: `%LOCALAPPDATA%\\SpaceDrive\\` on Windows
@@ -77,8 +76,3 @@ def install_dir() -> Path:
     if is_frozen():
         return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parent.parent
-
-
-def scripts_dir() -> Path:
-    """Directory containing the helper scripts (paddle_worker.py, install_paddle.ps1)."""
-    return bundle_dir() / "scripts"

@@ -1,13 +1,8 @@
 """Fine-tune a Tesseract LSTM model on the SC HUD font.
 
-Mirrors the spirit of ``tools/train_paddle.py`` but produces a
-``.traineddata`` instead of a PaddleX inference dir. Pipeline:
-
-  1. Locate ``tesseract.exe`` / ``lstmtraining.exe`` / ``combine_tessdata.exe``
-     plus a base ``eng.traineddata`` (from a stock Tesseract 5 install).
-  2. If the user passed a ``--video``, build a Paddle-format dataset via
-     ``scripts/prepare_paddle_dataset.py`` and convert it to the Tesseract
-     layout via ``scripts/paddle_to_tesseract_dataset.py``.
+  1. Locate Tesseract, the LSTM tools and an English base model.
+  2. Use scripts/build_tesseract_ncc_dataset.py to prepare labelled rows from
+     video with the existing ONNX glyph classifier, or reuse reviewed pairs.
   3. Generate per-pair ``.lstmf`` files: ``tesseract <img> <stem>
      --psm 7 lstm.train`` (Tesseract reads the matching ``<stem>.gt.txt``).
   4. Extract the LSTM head from ``eng.traineddata`` via ``combine_tessdata
@@ -16,9 +11,8 @@ Mirrors the spirit of ``tools/train_paddle.py`` but produces a
   5. Finalise with ``lstmtraining --stop_training`` to package the
      ``spacedrive.traineddata`` consumed at runtime.
 
-The output is committed at ``models/tessdata/spacedrive.traineddata`` so
-the GPS works out of the box for end users (cf. plan §"Livraison
-out-of-the-box"). Re-run only when retraining on new gameplay.
+The default output is models/tessdata/spacedrive.traineddata. Review
+generated examples and validate the model before selecting it at runtime.
 """
 from __future__ import annotations
 
@@ -73,26 +67,16 @@ def _find_eng_traineddata() -> Path:
     )
 
 
-def _build_paddle_dataset(videos: list[Path], paddle_dir: Path, max_frames: int) -> None:
+def _build_tesseract_dataset(videos: list[Path], tess_dir: Path, max_frames: int) -> None:
+    """Prepare native image/ground-truth pairs and the train/eval split."""
     cmd = [
         sys.executable,
-        str(ROOT / "scripts" / "prepare_paddle_dataset.py"),
-        "--output", str(paddle_dir),
+        str(ROOT / "scripts" / "build_tesseract_ncc_dataset.py"),
+        "--output", str(tess_dir),
         "--max-frames", str(max_frames),
         "--video", *[str(v) for v in videos],
     ]
-    logger.info("Building Paddle dataset: %s", " ".join(cmd))
-    subprocess.check_call(cmd)
-
-
-def _convert_to_tesseract(paddle_dir: Path, tess_dir: Path) -> None:
-    cmd = [
-        sys.executable,
-        str(ROOT / "scripts" / "paddle_to_tesseract_dataset.py"),
-        "--paddle-dir", str(paddle_dir),
-        "--output", str(tess_dir),
-    ]
-    logger.info("Converting to Tesseract layout: %s", " ".join(cmd))
+    logger.info("Preparing Tesseract pairs in %s", tess_dir)
     subprocess.check_call(cmd)
 
 
@@ -329,9 +313,6 @@ def main() -> int:
                         "--skip-prepare AND --tess-dir already contain pairs.")
     p.add_argument("--videos-dir", type=Path,
                    help="Directory of .mp4 files to sample from (auto-discovery).")
-    p.add_argument("--paddle-dir", type=Path,
-                   default=ROOT / "dataset" / "paddle_rec",
-                   help="Intermediate Paddle dataset (built unless reused)")
     p.add_argument("--tess-dir", type=Path,
                    default=ROOT / "dataset" / "tesseract",
                    help="Tesseract pair directory")
@@ -340,8 +321,7 @@ def main() -> int:
     p.add_argument("--max-frames", type=int, default=1000)
     p.add_argument("--max-iterations", type=int, default=4000)
     p.add_argument("--skip-prepare", action="store_true",
-                   help="Re-use existing --tess-dir contents (skip paddle "
-                        "build + conversion).")
+                   help="Reuse reviewed Tesseract pairs and splits from --tess-dir.")
     args = p.parse_args()
 
     tesseract_bin = _find_tess_binary("tesseract")
@@ -360,12 +340,7 @@ def main() -> int:
         if not videos:
             logger.error("Pass at least one --video or --videos-dir (or --skip-prepare).")
             return 2
-        if args.paddle_dir.exists():
-            shutil.rmtree(args.paddle_dir)
-        _build_paddle_dataset(videos, args.paddle_dir, args.max_frames)
-        if args.tess_dir.exists():
-            shutil.rmtree(args.tess_dir)
-        _convert_to_tesseract(args.paddle_dir, args.tess_dir)
+        _build_tesseract_dataset(videos, args.tess_dir, args.max_frames)
     elif not args.tess_dir.is_dir():
         logger.error("--skip-prepare set but %s does not exist.", args.tess_dir)
         return 2

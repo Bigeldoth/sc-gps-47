@@ -141,7 +141,7 @@ C'est l'aboutissement : remplacer Tesseract pour les chiffres par un classifieur
 |---|---|
 | Memory reading | EAC actif depuis nov. 2021 → ban garanti |
 | Real-ESRGAN super-resolution | 150-300 ms même GPU, incompatible avec scan 50 ms |
-| PaddleOCR / EasyOCR CPU | 80-800 ms par image, viole la contrainte temps réel |
+| EasyOCR CPU | 80-800 ms par image, viole la contrainte temps réel |
 | Multi-frame averaging | +300 ms latence, le shift-invariant matching le rend inutile |
 | Augmentation excessive du nombre de passes | Diminishing returns, le bruit cross-pass devient le problème |
 

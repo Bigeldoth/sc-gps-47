@@ -26,7 +26,14 @@ def _normalize_zone(name):
     """
     if not name:
         return ""
-    return re.sub(r'[^a-z0-9]+', '', name.lower())
+    # OCR may include the HUD label, while imported POIs omit it.
+    name = re.sub(r'^[\W_]*7?[zf7]one\s*:\s*', '', name.lower())
+    key = re.sub(r'[^a-z0-9]+', '', name)
+    # Narrowly correct observed HUD font confusions on nyx1. Do not
+    # fuzzy-match other planet or moon numbers for the compass.
+    if re.fullmatch(r'n(?:y|v|yv)xi?[1il]', key):
+        return "nyx1"
+    return key
 
 
 def _zones_match(a, b, threshold=_ZONE_MATCH_THRESHOLD):
@@ -43,7 +50,7 @@ def _zones_match(a, b, threshold=_ZONE_MATCH_THRESHOLD):
         return False
     if a_norm == b_norm:
         return True
-    # Containment fallback: paddle frequently truncates noisy zone reads to
+    # Containment fallback: OCR can truncate noisy zone reads to
     # the trailing landmark (`Zone:OOC_Stanton_3_ArcCorp` ↔ `ArcCorp`).
     # If one normalized name is a substring of the other AND that shared
     # segment is at least 5 chars (avoids spurious 2-char matches), treat
