@@ -25,6 +25,11 @@ pytesseract>=0.3.10
 # GUI
 PyQt6>=6.5.0
 
+# Read-only Star Citizen 5.0 telemetry (loaded only in Beta mode).
+grpcio>=1.76,<2
+protobuf>=6.33.6,<8
+pywin32>=306; sys_platform == "win32"
+
 # Global hotkeys (keyboard capture when app is not focused)
 pynput>=1.7.6
 

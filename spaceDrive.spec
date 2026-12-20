@@ -49,6 +49,12 @@ a = Analysis(
         'pynput',
         'pynput.keyboard',
         'onnxruntime',
+        'grpc.aio',
+        'grpc._cython.cygrpc',
+        'google.protobuf.descriptor_pb2',
+        'google.protobuf.message_factory',
+        'sc_telemetry',
+        'win32cred',
         'certifi',  # CA bundle for HTTPS downloads from inside the bundle
         # First-party — make sure PyInstaller bundles them even if it
         # can't follow every dynamic import chain.

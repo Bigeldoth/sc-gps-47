@@ -1,0 +1,110 @@
+"""Local compass and speed plausibility checks for telemetry-assisted navigation."""
+import math
+from itertools import pairwise
+
+from navigation import _normalize_zone, _surface_is_body_relative, normalize_angle_signed
+
+
+# At the default 20 Hz allow two periods of capture/receipt skew at an edge.
+# Longer gaps inside the interval invalidate the speed constraint entirely.
+_MAX_EDGE_S = 0.10
+_MAX_GAP_S = 0.25
+# Initial tuning: the existing Kalman position noise scale (20 m) plus
+# 10% of the integrated distance for sample timing and interpolation error.
+_POSITION_MARGIN_M = 20.0
+_TRAVEL_MARGIN = 0.10
+
+
+def travel_limit_km(samples, start_t, end_t) -> float | None:
+    """Conservative displacement limit between two OCR capture times.
+
+    Integrate speed (m/s) over the capture interval in monotonic seconds.
+    Compare raw coordinates from the same frame against the last accepted
+    raw fix. A turn can make displacement much shorter than the path length.
+    Return None to use the ordinary OCR checks when coverage is insufficient.
+    """
+    if start_t is None or end_t is None or not samples or len(samples) < 2:
+        return None
+    if not math.isfinite(start_t) or not math.isfinite(end_t) or end_t <= start_t:
+        return None
+
+    first, last = samples[0], samples[-1]
+    if first.t >= end_t or last.t <= start_t:
+        return None
+    if first.t > start_t + _MAX_EDGE_S or last.t < end_t - _MAX_EDGE_S:
+        return None
+
+    # Hold the nearest speed only at an uncovered edge. Interior endpoints
+    # are interpolated so an OCR worker's latency cannot extend the integral.
+    distance_m = max(0.0, first.t - start_t) * first.speed_m_s
+    distance_m += max(0.0, end_t - last.t) * last.speed_m_s
+    for left, right in pairwise(samples):
+        gap = right.t - left.t
+        if not math.isfinite(gap) or gap <= 0:
+            return None
+        if right.t <= start_t or left.t >= end_t:
+            continue
+        if gap > _MAX_GAP_S:
+            return None
+        if not all(math.isfinite(v) and v >= 0 for v in (left.speed_m_s, right.speed_m_s)):
+            return None
+        start = max(start_t, left.t)
+        end = min(end_t, right.t)
+        slope = (right.speed_m_s - left.speed_m_s) / gap
+        start_speed = left.speed_m_s + slope * (start - left.t)
+        end_speed = left.speed_m_s + slope * (end - left.t)
+        distance_m += 0.5 * (start_speed + end_speed) * (end - start)
+
+    limit_m = distance_m * (1.0 + _TRAVEL_MARGIN) + _POSITION_MARGIN_M
+    return limit_m / 1000.0 if math.isfinite(limit_m) else None
+
+
+def compass_bearing_deg(position, target) -> float | None:
+    """Clockwise local azimuth of a surface POI in a body-centred OOC.
+
+    Assume +Z is planetary north. East is +Z cross up, pointing toward
+    -X on the +Y meridian as in SpaceDrive's existing OOC convention.
+    Unknown frames and ill-conditioned projections defer to classic guidance.
+    """
+    if not position or not target or target.get("kind") != "surface":
+        return None
+    # Fuzzy OCR matching can conflate similarly named moons. Require both
+    # frame names here even if legacy navigation has already locked a zone.
+    zone = _normalize_zone(position.get("ooc"))
+    if not zone or zone.startswith(("unknown", "root", "solarsystem", "jumppoint")):
+        return None
+    if zone != _normalize_zone(target.get("ooc")):
+        return None
+    for point in (position, target):
+        for axis in ("x", "y", "z"):
+            value = point.get(axis)
+            if not isinstance(value, (int, float)) or not math.isfinite(value):
+                return None
+    if not _surface_is_body_relative(position, target):
+        return None
+
+    x, y, z = position["x"], position["y"], position["z"]
+    equatorial = math.hypot(x, y)
+    if equatorial < 0.001:  # Within one metre of a pole, east is unstable.
+        return None
+    radius = math.hypot(equatorial, z)
+    cos_lon, sin_lon = x / equatorial, y / equatorial
+    cos_lat, sin_lat = equatorial / radius, z / radius
+
+    # Both local unit vectors are tangent to the sphere. Dotting the target
+    # directly with them removes its radial component and the observer offset.
+    tx, ty, tz = target["x"], target["y"], target["z"]
+    east = -sin_lon * tx + cos_lon * ty
+    north = cos_lat * tz - sin_lat * (cos_lon * tx + sin_lon * ty)
+    if math.hypot(east, north) < 0.001:  # Radial target or antipode.
+        return None
+    return math.degrees(math.atan2(east, north)) % 360.0
+
+
+def heading_correction_deg(bearing, heading) -> float | None:
+    """Shortest turn in [-180, 180) degrees, positive to the right."""
+    if bearing is None or heading is None:
+        return None
+    if not math.isfinite(bearing) or not math.isfinite(heading):
+        return None
+    return normalize_angle_signed(bearing - heading)
