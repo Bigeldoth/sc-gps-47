@@ -22,7 +22,7 @@ def app():
     return QApplication.instance() or QApplication([])
 
 
-def test_hidden_until_valid_correction_and_never_activates(app):
+def test_hidden_by_default_and_never_activates(app):
     owner = QWidget()
     arrow = GuidanceArrow(owner, locked=True)
     assert arrow.isWindow()
@@ -38,6 +38,51 @@ def test_hidden_until_valid_correction_and_never_activates(app):
         arrow.set_guidance(unavailable)
         assert not arrow.isVisible()
     owner.close()
+
+
+def test_waiting_clears_previous_direction_and_never_claims_a_fix(app, monkeypatch):
+    arrow = GuidanceArrow(scale=85, locked=True)
+    arrow.set_waiting()
+    assert arrow.isVisible() and arrow._waiting
+    assert arrow._angle is None and not arrow._signal_lost
+    assert arrow.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    waiting = arrow.grab().toImage()
+    update = Mock(wraps=arrow.update)
+    monkeypatch.setattr(arrow, "update", update)
+    arrow.set_waiting()
+    update.assert_not_called()
+    arrow.set_guidance(0)
+    assert not arrow._waiting and arrow._angle == 0
+    assert arrow.grab().toImage() != waiting
+    arrow.set_guidance(-45, signal_lost=True)
+    assert arrow._signal_lost and not arrow._waiting
+    arrow.set_waiting()
+    assert arrow._angle is None and not arrow._signal_lost
+    assert arrow.grab().toImage() == waiting
+    arrow.set_guidance(None)
+    assert arrow.isHidden() and not arrow._waiting
+    arrow.close()
+
+
+@pytest.mark.parametrize("size", [122, 288])
+def test_waiting_draws_reticle_and_badge_without_course_marker(size):
+    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    paint_guidance_arrow(painter, size, None)
+    painter.end()
+
+    def at(x, y):
+        return image.pixelColor(round((80 + x) * size / 160), round((80 + y) * size / 160))
+
+    assert at(0, 0).red() > 230
+    for x, y in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        # All four axes are lit inside the dial, with no directional course dot.
+        assert at(x * 35, y * 35).green() > 150
+        assert at(x * 72, y * 72).red() < 220
+    for x in (-20, -6, 6, 16):
+        strokes = [at(x + dx, 66 + dy) for dx in (-1, 0, 1) for dy in range(-4, 5)]
+        assert any(c.red() > 200 and c.green() > 145 and c.blue() < 135 for c in strokes)
 
 
 def test_signal_change_repaints_same_angle_and_restores_normal_style(app, monkeypatch):
@@ -86,12 +131,16 @@ def test_lost_amber_face_and_badge_leave_course_dot_visible(app, size, heading, 
     assert all(image.pixelColor(size // 2, y).alpha() == 0 for y in (0, size - 1))
 
 
-def test_drag_persists_only_when_unlocked(app):
+@pytest.mark.parametrize("waiting", [False, True])
+def test_drag_persists_only_when_unlocked(app, waiting):
     arrow = GuidanceArrow()
     bounds = app.primaryScreen().availableGeometry()
     start = bounds.topLeft() + QPoint(40, 100)
     arrow.set_position(start.x(), start.y())
-    arrow.set_guidance(38)
+    if waiting:
+        arrow.set_waiting()
+    else:
+        arrow.set_guidance(38)
     app.processEvents()
     signals = QSignalSpy(arrow.position_changed)
     center = arrow.rect().center()

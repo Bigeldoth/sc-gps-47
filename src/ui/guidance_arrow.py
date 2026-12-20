@@ -43,6 +43,8 @@ def _draw_dial(painter, angle, signal_lost):
         painter.rotate(15)
     painter.restore()
 
+    if angle is None:
+        return  # Acquisition has neither a turn arc nor a course dot.
     arc = QRectF(-72, -72, 144, 144)
     painter.setPen(QPen(QColor("#ffaf36" if signal_lost else "#5fffe3"), 3.2, cap=Qt.PenCapStyle.RoundCap))
     painter.drawArc(arc, 90 * 16, -round(angle * 16))
@@ -134,36 +136,66 @@ def _draw_arrow(painter, angle, signal_lost):
                          project(vertex(17*side, -35, -7)))
 
 
-def _draw_lost_badge(painter, angle):
+def _draw_reticle(painter):
+    """Four identical quadrants indicate acquisition without suggesting a turn."""
+    painter.save()
+    ring = QRectF(-34, -34, 68, 68)
+    for _ in range(4):
+        painter.setPen(QPen(QColor("#ffaf36"), 3.2, cap=Qt.PenCapStyle.RoundCap))
+        painter.drawArc(ring, 14 * 16, 62 * 16)
+        painter.setPen(QPen(QColor("#ffe6a4"), 2.8, cap=Qt.PenCapStyle.RoundCap))
+        painter.drawLine(0, -44, 0, -24)
+        painter.rotate(90)
+    painter.setPen(QPen(QColor("#cb8026"), 1.8))
+    painter.drawEllipse(QPointF(), 16, 16)
+    painter.setPen(Qt.PenStyle.NoPen)
+    painter.setBrush(QColor("#ffdb84"))
+    painter.drawEllipse(QPointF(), 5, 5)
+    painter.restore()
+
+
+def _draw_status_badge(painter, angle):
     """Keep the warning clear of the course dot even for a turn back."""
     painter.save()
-    painter.translate(0, -66 if abs(math.remainder(angle, 360)) > 135 else 66)
+    turn_back = angle is not None and abs(math.remainder(angle, 360)) > 135
+    painter.translate(0, -66 if turn_back else 66)
     painter.setPen(QPen(QColor("#ffb53b"), 1.6))
     painter.setBrush(QColor("#231407"))
     painter.drawRoundedRect(QRectF(-28, -10.5, 56, 21), 4, 4)
 
-    # Vector lettering keeps LOST legible at HUD sizes without a system font.
+    # Vector lettering keeps WAIT and LOST legible at HUD sizes without a system font.
     painter.setBrush(Qt.BrushStyle.NoBrush)
     painter.setPen(QPen(QColor("#ffcf66"), 2.4, join=Qt.PenJoinStyle.BevelJoin))
-    painter.drawPolyline(QPolygonF([QPointF(-20, -5), QPointF(-20, 5), QPointF(-14, 5)]))
-    painter.drawRoundedRect(QRectF(-10, -5, 7, 10), 1.5, 1.5)
-    painter.drawPolyline(QPolygonF([QPointF(8, -5), QPointF(1, -5), QPointF(1, 0),
-                                    QPointF(8, 0), QPointF(8, 5), QPointF(1, 5)]))
+    if angle is None:
+        painter.drawPolyline(QPolygonF([QPointF(-22, -5), QPointF(-20, 5), QPointF(-17, -1),
+                                       QPointF(-14, 5), QPointF(-12, -5)]))
+        painter.drawPolyline(QPolygonF([QPointF(-8, 5), QPointF(-5, -5),
+                                       QPointF(-3, -5), QPointF(0, 5)]))
+        painter.drawLine(-6, 1, -2, 1)
+        painter.drawLine(6, -5, 6, 5)
+    else:
+        painter.drawPolyline(QPolygonF([QPointF(-20, -5), QPointF(-20, 5), QPointF(-14, 5)]))
+        painter.drawRoundedRect(QRectF(-10, -5, 7, 10), 1.5, 1.5)
+        painter.drawPolyline(QPolygonF([QPointF(8, -5), QPointF(1, -5), QPointF(1, 0),
+                                       QPointF(8, 0), QPointF(8, 5), QPointF(1, 5)]))
     painter.drawLine(12, -5, 20, -5)
     painter.drawLine(16, -5, 16, 5)
     painter.restore()
 
 
-def paint_guidance_arrow(painter: QPainter, size: int, angle: float, *, signal_lost=False) -> None:
-    """Draw a square indicator in logical pixels, independent of screen DPI."""
+def paint_guidance_arrow(painter: QPainter, size: int, angle: float | None, *, signal_lost=False) -> None:
+    """Draw the turn or, before the first valid angle, a neutral acquisition dial."""
     painter.save()
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.translate(size / 2, size / 2)
     painter.scale(size / 160, size / 160)
-    _draw_dial(painter, angle, signal_lost)
-    _draw_arrow(painter, angle, signal_lost)
-    if signal_lost:
-        _draw_lost_badge(painter, angle)
+    _draw_dial(painter, angle, signal_lost or angle is None)
+    if angle is None:
+        _draw_reticle(painter)
+    else:
+        _draw_arrow(painter, angle, signal_lost)
+    if signal_lost or angle is None:
+        _draw_status_badge(painter, angle)
     painter.restore()
 
 
@@ -185,6 +217,7 @@ class GuidanceArrow(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self._angle = None
         self._signal_lost = False
+        self._waiting = False
         self._drag_offset = None
         self._locked = False
         self.set_scale(scale)
@@ -230,25 +263,34 @@ class GuidanceArrow(QWidget):
         if visible:
             self.show()
 
+    def set_waiting(self) -> None:
+        """Show the movable dial while waiting for the first valid turn."""
+        self._show_dial(None, signal_lost=False)
+
     def set_guidance(self, angle_deg: float | None, *, signal_lost=False) -> None:
         """Display the supplied correction and its signal state, or hide on None."""
         if angle_deg is None or not math.isfinite(angle_deg):
             self._angle = None
             self._signal_lost = False
+            self._waiting = False
             self._finish_drag()
             self.hide()
             return
-        angle = math.remainder(angle_deg, 360)
-        if angle != self._angle or signal_lost != self._signal_lost:
+        self._show_dial(math.remainder(angle_deg, 360), signal_lost=signal_lost)
+
+    def _show_dial(self, angle, *, signal_lost):
+        waiting = angle is None
+        if angle != self._angle or signal_lost != self._signal_lost or waiting != self._waiting:
             self._angle = angle
             self._signal_lost = signal_lost
+            self._waiting = waiting
             self.update()
         if not self.isVisible():
             self._keep_on_screen()
             self.show()
 
     def paintEvent(self, event):
-        if self._angle is not None:
+        if self._waiting or self._angle is not None:
             painter = QPainter(self)
             paint_guidance_arrow(painter, self.width(), self._angle, signal_lost=self._signal_lost)
             painter.end()

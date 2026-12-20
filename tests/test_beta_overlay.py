@@ -278,13 +278,65 @@ def test_spurious_zone_and_metres_do_not_move_nyx_fix(overlay, records):
     assert overlay._pending_zone is None
 
 
+def test_surface_go_shows_waiting_dial_before_first_fix(overlay, records, caplog):
+    overlay.nav.clear_target()
+    overlay.config_manager.config.set("Navigation", "arrow_enabled", "True")
+    t = time.monotonic() - .4
+    pilot(overlay, t)
+    arrow = overlay._guidance_arrow
+    assert arrow.isHidden()
+    poi = dict(x=-5., y=500., z=0., name="Surface", ooc="Daymar", kind="surface")
+    with caplog.at_level("INFO"):
+        overlay._on_goto_requested(poi)
+        assert arrow.isVisible() and arrow._waiting and arrow._angle is None
+        assert "WAIT GPS" in overlay.flight_label.text()
+        overlay._refresh_flight()
+        assert caplog.text.count("Guidance dial: WAIT") == 1
+        overlay._on_worker_result(fix(t, None))
+        assert records()[-1]["heading_correction_deg"] is None
+        overlay._on_worker_result(fix(t + .1))
+        assert arrow.isVisible() and arrow._angle == pytest.approx(45)
+        assert not arrow._waiting and not arrow._signal_lost
+        # Lose the stream before the next timer tick. The fix still counts.
+        overlay._flight.snapshot.return_value = TelemetrySnapshot("stale", (), 3)
+        overlay._refresh_flight()
+        assert arrow.isVisible() and arrow._signal_lost and arrow._angle == pytest.approx(45)
+        assert "Guidance dial: active" in caplog.text and "Guidance dial: LOST" in caplog.text
+        overlay._on_goto_requested(dict(poi, kind="space"))
+        assert arrow.isHidden() and overlay._last_arrow_turn is None
+
+
+@pytest.mark.parametrize("reason", ["GPS", "HDG", "ALT", "ZONE", "SYNC", None])
+def test_go_uses_only_a_current_paired_fix(overlay, monkeypatch, reason):
+    overlay.nav.clear_target()
+    overlay.config_manager.config.set("Navigation", "arrow_enabled", "True")
+    t = time.monotonic() - .4
+    pilot(overlay, t)
+    sample = FlightSample(t + (.3 if reason == "SYNC" else 0), 0.,
+                          None if reason == "HDG" else 45., reason != "ALT")
+    overlay._flight.snapshot.return_value = TelemetrySnapshot("connected", (sample,), 2)
+    overlay._on_worker_result(fix(t))
+    if reason == "GPS":
+        monkeypatch.setattr(overlay, "_coord_age_s", lambda: 5.)
+    zone = "Other" if reason == "ZONE" else "Daymar"
+    overlay._on_goto_requested(dict(x=-5., y=500., z=0., name="Test", ooc=zone, kind="surface"))
+    arrow = overlay._guidance_arrow
+    assert arrow.isVisible()
+    if reason:
+        assert arrow._waiting and arrow._angle is None
+        assert f"WAIT {reason}" in overlay.flight_label.text()
+    else:
+        assert not arrow._waiting and arrow._angle == pytest.approx(45)
+        assert "BRG 090" in overlay.flight_label.text()
+
+
 def test_arrow_follows_latest_hdg_without_waiting_for_ocr(overlay, monkeypatch):
     t = time.monotonic() - .4
     assert overlay._guidance_arrow is None
     overlay.config_manager.config.set("Navigation", "arrow_enabled", "True")
     pilot(overlay, t)
     arrow = overlay._guidance_arrow
-    assert arrow.isHidden()
+    assert arrow.isVisible() and arrow._waiting
     overlay._on_worker_result(fix(t))
     overlay._refresh_flight()
     assert arrow.isVisible() and arrow._angle == pytest.approx(45)
@@ -383,5 +435,8 @@ def test_held_arrow_is_cleared_on_navigation_end(overlay, event):
         overlay.config_manager.config.set("Navigation", "arrow_enabled", "False")
         overlay._configure_guidance_arrow()
     overlay._refresh_flight()
-    assert not arrow.isVisible()
+    if event in ("retarget", "zone"):
+        assert arrow.isVisible() and arrow._waiting and arrow._angle is None
+    else:
+        assert not arrow.isVisible()
     assert overlay._last_arrow_turn is None

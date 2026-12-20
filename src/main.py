@@ -758,6 +758,7 @@ class GPSOverlay(QMainWindow):
         self._bearing = BearingStabilizer()
         self._guidance_arrow = None
         self._last_arrow_turn = None
+        self._arrow_status = None
         self._has_compass_correction = False
         self._beta = self.config_manager.use_game_telemetry()
 
@@ -1268,6 +1269,9 @@ class GPSOverlay(QMainWindow):
                     self._smoothed_distance_km = a * dist_km + (1 - a) * prev
             self._last_raw_distance_km = dist_km
             self._update_surface_bearing(flight, t_capture)
+            # A brief fix can disappear before the next 50 ms instrument tick.
+            if self._guidance_arrow is not None and not self._has_compass_correction:
+                self._refresh_flight(flight)
 
             self._record_telemetry(data, "ok", flight, raw_pos=raw_pos, gate=gate)
         else:
@@ -1767,6 +1771,7 @@ class GPSOverlay(QMainWindow):
         cfg = self.config_manager
         if not self._beta or not cfg.get_arrow_enabled():
             self._last_arrow_turn = None
+            self._arrow_status = None
             if self._guidance_arrow is not None:
                 self._guidance_arrow.close()
                 self._guidance_arrow.deleteLater()
@@ -1814,7 +1819,24 @@ class GPSOverlay(QMainWindow):
             return self._bearing.value
         return None
 
-    def _refresh_guidance_arrow(self, correction):
+    def _missing_guidance_input(self, snapshot, sample):
+        """Explain an unavailable turn without relaxing the navigation filters."""
+        age = self._coord_age_s()
+        if self._capture_error or age is None or age >= self._stale_threshold_s:
+            return "GPS"
+        if sample is None or sample.heading_deg is None:
+            return "HDG"
+        if not sample.planetary:
+            return "ALT"
+        if _normalize_zone(self.current_data.get("ooc")) != _normalize_zone(self.nav.target.get("ooc")):
+            return "ZONE"
+        if self._velocity_tracker.integrity != "FRESH":
+            return "GPS"
+        if snapshot.epoch != self._flight_epoch or not sample_at_capture(snapshot, self._last_coord_ts):
+            return "SYNC"
+        return "BRG"
+
+    def _refresh_guidance_arrow(self, correction, snapshot, sample):
         """Only the dial can hold a previous turn. Never feed it into BRG or the log."""
         arrow = self._guidance_arrow
         if arrow is None:
@@ -1822,16 +1844,40 @@ class GPSOverlay(QMainWindow):
         target = self.nav.target
         if self._last_arrow_turn is not None and self._last_arrow_turn[0] is not target:
             self._last_arrow_turn = None
-        if target is not None and correction is not None:
-            self._last_arrow_turn = (target, correction)
-        if not self.is_visible or self._quitting or self._last_arrow_turn is None:
+        # A predicted distance during an outage cannot establish arrival.
+        arrived = (self._last_raw_distance_km is not None
+                   and self._last_raw_distance_km * 1000 < self._arrival_radius_m)
+        reason = None
+        if not target or target.get("kind") != "surface" or arrived:
+            self._last_arrow_turn = None
+            state = "arrived" if arrived else "no surface target"
             arrow.set_guidance(None)
-            return
-        arrow.set_guidance(self._last_arrow_turn[1], signal_lost=correction is None)
+        elif not self.is_visible or self._quitting:
+            state = "hidden"
+            arrow.set_guidance(None)
+        elif correction is not None:
+            state = "active"
+            self._last_arrow_turn = (target, correction)
+            arrow.set_guidance(correction)
+        else:
+            reason = self._missing_guidance_input(snapshot, sample)
+            if self._last_arrow_turn is None:
+                state = "WAIT"
+                arrow.set_waiting()
+            else:
+                state = "LOST"
+                arrow.set_guidance(self._last_arrow_turn[1], signal_lost=True)
+        if self._arrow_status != (state, reason):
+            self._arrow_status = (state, reason)
+            logger.info("Guidance dial: %s, missing=%s, visible=%s, position=(%d, %d)",
+                        state, reason or "-", arrow.isVisible(), arrow.x(), arrow.y())
+        if reason:
+            return f"{state} {reason}"
 
-    def _refresh_flight(self):
+    def _refresh_flight(self, snapshot=None):
         """Refresh heading independently of OCR, including rotations in place."""
-        snapshot = self._flight.snapshot()
+        if snapshot is None:
+            snapshot = self._flight.snapshot()
         sample = snapshot.samples[-1] if snapshot.samples else None
         status = (snapshot.status, sample is not None)
         if status != self._last_flight_status:
@@ -1867,8 +1913,10 @@ class GPSOverlay(QMainWindow):
                 if turn:
                     direction = "→" if turn > 0 else "←"
                 text += f"   BRG {round(bearing) % 360:03d}° {direction}{abs(turn)}°"
+        hint = self._refresh_guidance_arrow(correction, snapshot, sample)
+        if hint and sample is not None:
+            text += f"   {hint}"
         self.flight_label.setText(text)
-        self._refresh_guidance_arrow(correction)
         if self._has_compass_correction != (correction is not None):
             self._has_compass_correction = correction is not None
             self._refresh_nav_label()
@@ -2245,7 +2293,7 @@ class GPSOverlay(QMainWindow):
         try:
             if self.poi_manager_window is None or not self.poi_manager_window.isVisible():
                 self.poi_manager_window = POIManagerWindow(self.nav, self)
-                self.poi_manager_window.destination_changed.connect(self._on_destination_changed)
+                # GO emits both signals. Start navigation once, on the explicit request.
                 self.poi_manager_window.goto_requested.connect(self._on_goto_requested)
             self._bring_dialog_to_front(self.poi_manager_window)
         except Exception:
@@ -2329,20 +2377,23 @@ class GPSOverlay(QMainWindow):
         logger.info(f"Destination set: {poi['name']}")
 
     def _on_goto_requested(self, poi):
-        self._reset_bearing(clear_arrow=True)
-        self.nav.set_target(
-            poi["x"], poi["y"], poi["z"], poi["name"],
-            ooc=poi.get("ooc"), kind=poi.get("kind", "space"),
-        )
-        self._smoothed_distance_km = None
-        self._last_raw_distance_km = None
-        self._smoothed_yaw_off = None
-        self._smoothed_pitch_off = None
-        self._last_raw_yaw_off = None
-        self._last_raw_pitch_off = None
-        self._refresh_nav_label()
+        self._on_destination_changed(poi)
         if not self.is_visible:
             self.toggle_overlay()
+        if self._guidance_arrow is not None and self.nav.target.get("kind") == "surface":
+            # GO may arrive just after the only good fix. Use it immediately
+            # only if it is still fresh and belongs to the same instrument stream.
+            flight = self._flight.snapshot()
+            age = self._coord_age_s()
+            if (age is not None and age < self._stale_threshold_s and not self._capture_error
+                    and self._velocity_tracker.integrity == "FRESH"
+                    and self._flight_epoch == flight.epoch
+                    and _normalize_zone(self.current_data.get("ooc")) == _normalize_zone(poi.get("ooc"))):
+                distance = self.nav.calculate_distance(self.current_data)
+                self._smoothed_distance_km = self._last_raw_distance_km = distance
+                self._update_surface_bearing(flight, self._last_coord_ts)
+            self._refresh_flight(flight)
+            self._refresh_nav_label()
 
     def _build_velocity_tracker(self):
         """Construct a VelocityTracker with the Kalman tuning knobs from config.

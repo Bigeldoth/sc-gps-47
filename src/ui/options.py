@@ -527,8 +527,8 @@ class OptionsWindow(QDialog):
             self.arrow_enabled_check.toggled.connect(control.setEnabled)
         beta.addLayout(arrow_row)
         beta.addWidget(self._hint(
-            "Select a surface POI and press GO. Orange LOST freezes the last turn until guidance returns. "
-            "Drag to move the arrow. Lock it to let clicks pass through to the game."
+            "Press GO on a surface POI. Look near the bottom centre. WAIT means no turn yet. "
+            "LOST holds the last turn. Drag to move the dial or lock it to pass clicks through."
         ))
         layout.addWidget(self.game_settings)
         self.game_settings.hide()
