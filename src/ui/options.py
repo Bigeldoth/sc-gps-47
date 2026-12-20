@@ -2,7 +2,7 @@
 
 Tabbed dialog that surfaces the contents of config.ini:
   - General: capture display, scan interval, overlay opacity, status bar
-  - Navigation: arrival radius (in meters)
+  - Navigation: guidance mode, optional 3D arrow, arrival radius and filters
   - OCR: text engine, glyph engine, ONNX confidence threshold
   - Debug: capture-area outline, image dumps, verbose logging, log level
   - Hotkeys: 4 global shortcuts
@@ -254,8 +254,7 @@ class OptionsWindow(QDialog):
         self.setWindowTitle("SpaceDrive GPS — Settings")
         self.setMinimumWidth(680)
         self.setMinimumHeight(530)
-        # Larger minimum height to accommodate expanded Advanced Mode
-        self.resize(680, 750)
+        self.resize(680, self._fit_height(750))
 
         self._apply_dark_theme()
         self._create_ui()
@@ -508,6 +507,41 @@ class OptionsWindow(QDialog):
         beta.addWidget(self._hint(
             "Save to connect. Your passphrase is kept in Windows Credential Manager "
             "under SpaceDrive/StarCitizen/Telemetry. Leave blank to reuse it."
+        ))
+        beta.addWidget(self._section_title("3D guidance arrow"))
+        arrow_row = QHBoxLayout()
+        self.arrow_enabled_check = QCheckBox("Show arrow")
+        self.arrow_enabled_check.setAccessibleName("Show 3D guidance arrow")
+        arrow_row.addWidget(self.arrow_enabled_check)
+        arrow_row.addStretch()
+        self.arrow_locked_check = QCheckBox("Lock position")
+        arrow_row.addWidget(self.arrow_locked_check)
+        arrow_row.addStretch()
+        size_label = QLabel("Size")
+        self.arrow_scale_spin = QSpinBox()
+        self.arrow_scale_spin.setRange(50, 200)
+        self.arrow_scale_spin.setSingleStep(5)
+        self.arrow_scale_spin.setSuffix(" %")
+        self.arrow_scale_spin.setAccessibleName("Arrow size")
+        size_label.setBuddy(self.arrow_scale_spin)
+        arrow_row.addWidget(size_label)
+        arrow_row.addWidget(self.arrow_scale_spin)
+        arrow_row.addStretch()
+        self.arrow_recenter_button = QPushButton("Recenter")
+        self.arrow_recenter_button.setAutoDefault(False)
+        self.arrow_recenter_button.setCheckable(True)
+        self.arrow_recenter_button.setToolTip("Return to the bottom centre of the screen on save.")
+        self.arrow_recenter_button.toggled.connect(
+            lambda checked: self.arrow_recenter_button.setText("Recenter on save" if checked else "Recenter")
+        )
+        arrow_row.addWidget(self.arrow_recenter_button)
+        for control in (self.arrow_locked_check, size_label, self.arrow_scale_spin, self.arrow_recenter_button):
+            control.setEnabled(False)
+            self.arrow_enabled_check.toggled.connect(control.setEnabled)
+        beta.addLayout(arrow_row)
+        beta.addWidget(self._hint(
+            "The arrow appears when a surface bearing is available. Drag it to move it. "
+            "Lock the position to let clicks pass through to the game."
         ))
         layout.addWidget(self.game_settings)
         self.game_settings.hide()
@@ -1285,6 +1319,10 @@ class OptionsWindow(QDialog):
 
         # Navigation
         self.navigation_mode.setCurrentIndex(1 if cfg.use_game_telemetry() else 0)
+        self.arrow_enabled_check.setChecked(cfg.get_arrow_enabled())
+        self.arrow_locked_check.setChecked(cfg.get_arrow_locked())
+        self.arrow_scale_spin.setValue(cfg.get_arrow_scale())
+        self.arrow_recenter_button.setChecked(False)
         self.arrival_radius_spin.setValue(int(round(cfg.get_arrival_radius_m())))
         self.kalman_max_speed_spin.setValue(cfg.get_kalman_max_speed_km_s())
         self.kalman_sigma_a_spin.setValue(cfg.get_kalman_sigma_a())
@@ -1382,12 +1420,17 @@ class OptionsWindow(QDialog):
         # Schedule window resize after layout update
         QTimer.singleShot(100, self._resize_window)
 
+    def _fit_height(self, preferred):
+        # Leave room for the native title bar on scaled displays. The
+        # Navigation tab scrolls independently so Save stays in reach.
+        return min(preferred, self.screen().availableGeometry().height() - 48)
+
     def _resize_window(self):
         """Resize window to fit content after Advanced Mode toggle."""
         # Get the tabs widget's size hint
         self.tabs.adjustSize()
         # Resize the dialog with some padding
-        self.resize(self.width(), self.tabs.sizeHint().height() + 120)
+        self.resize(self.width(), self._fit_height(self.tabs.sizeHint().height() + 120))
 
     def _cfg_bool(self, section, option, default):
         raw = self.config_manager.get(section, option, fallback=str(default))
@@ -1440,6 +1483,12 @@ class OptionsWindow(QDialog):
             self._set_cfg('Overlay', 'compact_mode', self.compact_mode_check.isChecked())
 
             # Navigation
+            if mode == "beta":
+                self._set_cfg('Navigation', 'arrow_enabled', self.arrow_enabled_check.isChecked())
+                self._set_cfg('Navigation', 'arrow_locked', self.arrow_locked_check.isChecked())
+                self._set_cfg('Navigation', 'arrow_scale', self.arrow_scale_spin.value())
+                if self.arrow_recenter_button.isChecked():
+                    cfg.set_arrow_position(None, None, save=False)
             cfg.set_arrival_radius_m(self.arrival_radius_spin.value())
             cfg.set_kalman_max_speed_km_s(self.kalman_max_speed_spin.value())
             cfg.set_kalman_sigma_a(self.kalman_sigma_a_spin.value())

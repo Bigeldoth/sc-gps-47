@@ -186,6 +186,11 @@ class ConfigManager:
             'Navigation': {
                 'mode': 'live',
                 'arrival_radius_m': '1000.0',
+                'arrow_enabled': 'False',
+                'arrow_locked': 'False',
+                'arrow_scale': '85',
+                'arrow_x': '',
+                'arrow_y': '',
             },
             'Kalman': {
                 'max_speed_km_s': '2.5',
@@ -220,6 +225,48 @@ class ConfigManager:
 
     def use_game_telemetry(self):
         return self.get('Navigation', 'mode', fallback='live') == 'beta'
+
+    def get_arrow_enabled(self):
+        """Return the saved preference. Only Beta displays the guidance arrow."""
+        try:
+            return self.config.getboolean('Navigation', 'arrow_enabled', fallback=False)
+        except (ValueError, configparser.Error):
+            return False
+
+    def get_arrow_locked(self):
+        try:
+            return self.config.getboolean('Navigation', 'arrow_locked', fallback=False)
+        except (ValueError, configparser.Error):
+            return False
+
+    def get_arrow_scale(self):
+        try:
+            value = self.config.getint('Navigation', 'arrow_scale', fallback=85)
+        except (ValueError, configparser.Error):
+            return 85
+        return max(50, min(200, value))
+
+    def get_arrow_position(self):
+        """Return the top left in global Qt coordinates, including negative origins."""
+        try:
+            x = self.config.getint('Navigation', 'arrow_x')
+            y = self.config.getint('Navigation', 'arrow_y')
+        except (ValueError, configparser.Error):
+            return None, None
+        # Leave space for the arrow's centre offset in a signed Qt QPoint.
+        if max(abs(x), abs(y)) >= 2**31 - 1024:
+            return None, None
+        return x, y
+
+    def set_arrow_position(self, x, y, *, save=True):
+        """Save once on drag release, or stage a reset with other dialog edits."""
+        if x is None or y is None:
+            x, y = '', ''
+        else:
+            x, y = str(int(x)), str(int(y))
+        self.config.set('Navigation', 'arrow_x', x)
+        self.config.set('Navigation', 'arrow_y', y)
+        return self.save() if save else True
 
     def get_scan_interval(self):
         """Return the OCR scan interval in milliseconds."""
