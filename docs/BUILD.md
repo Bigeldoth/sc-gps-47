@@ -4,7 +4,7 @@
 
 ```powershell
 .\tools\build_installer.ps1
-# → dist\SpaceDrive-Setup-v1.0.0.exe (version read from VERSION)
+# → dist\SpaceDrive-Setup-v2.0.0.exe (version read from VERSION)
 ```
 
 That single command runs PyInstaller (one-folder bundle into `dist\spaceDrive\`)
@@ -124,8 +124,8 @@ python tools/versioning.py check
 
 `sync` updates `VERSION`, `[Updates] app_version` in `config.ini` (legacy mirror),
 and `MyAppVersion` in `installer/spaceDrive.iss`. **Build/release scripts never
-bump versions.** The prepared application version is `1.1.0`; the published
-release remains `v1.0.0` until the local release workflow is run explicitly.
+bump versions.** Check `VERSION` for the prepared application version and
+the public `latest.json` for the most recent published release.
 
 The build records source commit/fingerprint, bundle hashes and installer hash
 under ignored `dist/*-provenance.json` files. `-SkipPyInstaller` and `-SkipBuild`

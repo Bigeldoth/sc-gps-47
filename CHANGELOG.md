@@ -4,11 +4,22 @@ All notable changes to this project. Format inspired by [Keep a Changelog](https
 
 ---
 
-## [Unreleased]
+## [2.0.0] — 2026-12-20
 
-### SpaceDrive 2.0
+### Navigation
 - Optional Beta mode adds ship compass, speed and experimental surface guidance through the local Star Citizen telemetry service. Live remains the default.
 - Validate OCR displacement against time-aligned ship speed and reject inconsistent fixes before updating the display or sharing a position with the POI manager.
+- The optional movable 3D dial shows WAIT before the first valid turn and freezes the last turn in orange on signal loss. Heading refreshes independently of bearing stabilization.
+- Windows Credential Manager stores the telemetry passphrase. The optional local flight log records heading, bearing, speed and filter decisions.
+
+### OCR and updates
+- Locate the planet-relative HUD coordinates above SolarSystem and Root and reject cockpit-local readings. Bright backgrounds may still interrupt tracking.
+- Retire PaddleOCR and its installer. Keep Tesseract, ONNX and NCC. Existing settings migrate on startup.
+- Upgrade from v1.1.3 with the incremental updater or use the full Windows installer.
+
+---
+
+## Earlier OCR work
 
 ### Plan
 - Phase A of OCR optimization plan: color channel preprocessing (inspired by SC_OCR).
