@@ -8,7 +8,7 @@
 
 > **Installer hosted on the project VPS** — see the [latest release](https://github.com/Bigeldoth/sc-gps-47/releases/latest) for the direct download link, or fetch the always-current pointer at [`/releases/latest.json`](https://padek-interactive.tech/releases/latest.json).
 
-SpaceDrive continuously reads coordinates from the third text line of the game's debug HUD (`Zone: <name> Pos: X Y Z`) and provides an always-on-top overlay with distance, heading and data freshness indicator. The zone name may vary; no `OOC` prefix is required.
+SpaceDrive continuously reads local coordinates from the game's debug HUD (`Zone: <name> Pos: X Y Z`) and provides an always-on-top overlay with distance, heading and data freshness indicator. The zone name may vary. No `OOC` prefix is required.
 
 ## SpaceDrive 2.0 navigation modes
 
@@ -73,11 +73,12 @@ Disable recording after the flight. The log contains coordinates and target name
   1200x120 px at 3840x2160). The region starts at the top edge and reaches
   the right edge so trailing HUD units remain visible. Screenshot test mode
   uses the same geometry unless a custom crop is set.
-- **Navigation line**: OCR isolates the third physical text row from the top
-  (counting CamDir as the first row) before running any recognition engine.
-  Zone names are unrestricted; meters and kilometers are converted per axis.
-  If the third row cannot be located, no coordinates are returned. Root and
-  SolarSystem frames remain excluded. The cyan frame outlines the full capture.
+- **Navigation line**: SpaceDrive looks for the matching coordinates on the
+  SolarSystem and Root rows and reads the local row directly above them.
+  This accounts for a Client header or an interior vehicle row. Short legacy
+  captures retain the third-row fallback. SpaceDrive rejects meter-only
+  vehicle rows with long instance IDs and converts units per axis.
+  The cyan frame outlines the full capture.
 - **Capture display**: choose **Options → General → Star Citizen display**, then
   save to switch the capture monitor without restarting. The default follows the
   primary display. Explicit choices are remembered by display identity rather
@@ -245,7 +246,7 @@ Shortcuts are reconfigurable via `Shift+F2`.
 - `HotkeyListener` (pynput) on its own thread → Qt signals with mandatory `QueuedConnection`.
 
 **Coordinate frame:**
-- SpaceDrive reads the **third HUD row's local coordinates** for POIs and
+- SpaceDrive reads the **local zone coordinates** for POIs and
   navigation. Its zone name no longer needs an `OOC_` prefix. The interior
   container row above and the Root/SolarSystem rows below are not coordinate sources.
 - The saved POI field `ooc` remains the zone identifier for compatibility.

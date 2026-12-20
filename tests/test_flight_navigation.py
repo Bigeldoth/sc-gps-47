@@ -65,6 +65,13 @@ def surface(x, y, z, zone="Stanton_2b_Daymar"):
     return {"x": x, "y": y, "z": z, "ooc": zone, "kind": "surface"}
 
 
+@pytest.mark.parametrize("zone", ["Zone:nvxl", "7one:nvxil", "7Fone:nyvxl", "Zone:nyx1"])
+def test_nyx_hud_matches_same_surface_only(zone):
+    position = surface(0, 1000, 0, zone)
+    assert compass_bearing_deg(position, surface(-1, 1000, 0, "nyx1")) == pytest.approx(90)
+    assert compass_bearing_deg(position, surface(-1, 1000, 0, "nyx2")) is None
+
+
 @pytest.mark.parametrize("target, bearing", [
     (surface(0, 300, 1), 0),
     (surface(-1, 300, 1), 45),

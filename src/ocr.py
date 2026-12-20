@@ -16,10 +16,9 @@ Pipeline (NCC-first since Phase E):
   8. Multi-pass consensus: if ≥2 passes converge within ±0.1 km, average;
      otherwise, best score
 
-HUD navigation uses the third physical text row from the top, including
-CamDir when counting rows. Its zone name varies and need not contain OOC.
-All recognition engines receive the same isolated row, so coordinates from
-the interior/container row above cannot be paired with the navigation zone.
+HUD navigation uses the local row immediately above the matching absolute
+coordinate rows. Older, short captures can still use the third text row.
+All engines receive the same isolated row, independent of the Client header.
 Root/SolarSystem frames are still rejected. The legacy result key ``ooc``
 stores the selected row's zone for compatibility with saved POIs.
 
@@ -130,6 +129,16 @@ _RE_POS_SYSTEM_FRAME = re.compile(
 
 # Extracts the zone name before "Pos:" — accepts any format (OOC_, GrimHex, etc.)
 _RE_ZONE_NAME = re.compile(r'^(.*?)\s*[Pp]os:?\s*', re.IGNORECASE)
+
+
+def _is_instance_position(zone, line):
+    """Reject metre-only cockpit rows with a long runtime entity ID.
+
+    These can be the third row when a Client header is visible and the
+    absolute rows are clipped. Ordinary metre-only local zones remain valid.
+    """
+    tail = re.sub(r'[\s_]', '', zone)[-14:]
+    return sum(c.isdigit() for c in tail) >= 9 and _is_meter_line(line)
 
 # For missing '.' recovery: 7 or 8 digits before 'km'.
 # e.g. '41335653km' (7 digits = 4 integer + 3-4 potential decimals).
@@ -840,25 +849,72 @@ class OCRProcessor:
         # Quote the path to survive spaces ("Program Files", "ProgramData", …).
         return f'{self.tesseract_config} --tessdata-dir "{tessdata}"'
 
+    @staticmethod
+    def _navigation_row_index(binary, bands):
+        """Find the local row above SolarSystem and Root without reading names.
+
+        Those two rows end with the same right-aligned XYZ strings. The
+        SolarSystem label and ID also extend much farther left than Root.
+        Comparing only Z, or counting rows, is ambiguous on the 5.0 HUD.
+        """
+        if len(bands) < 3:
+            return None
+        if len(bands) < 4 or binary.shape[1] < 2:
+            return 2
+        height = int(np.median([end - start for start, end in bands]))
+        width = binary.shape[1]
+        # Ignore isolated specks to the left of the first character.
+        def text_width(start, end):
+            profile = (binary[start:end] > 0).mean(axis=0)
+            ink = np.convolve(profile, np.ones(height) / height, mode="same")
+            columns = np.flatnonzero(ink > 0.13)
+            return width - int(columns[0]) if columns.size else 0
+
+        widths = [text_width(*band) for band in bands]
+        # Use the first 80% of the glyphs as the template: the capture can
+        # clip the baseline of Root. Allow a small vertical alignment error.
+        suffix = min(width // 2, 32 * height)
+        margin = max(2, height // 5)
+        for i in range(len(bands) - 2, 1, -1):
+            if widths[i] - widths[i + 1] < 8 * height or widths[i + 1] < suffix:
+                continue
+            start, end = bands[i]
+            below, bottom = bands[i + 1]
+            visible = min(end - start, bottom - below, 4 * height // 5)
+            if visible < 0.55 * height:
+                continue
+            template = binary[start:start + visible, -suffix:]
+            search = binary[below - margin:bottom + margin, -suffix:]
+            if search.shape[0] < template.shape[0] or template.std() < 1:
+                continue
+            template = cv2.GaussianBlur(template, (5, 5), 1.5)
+            search = cv2.GaussianBlur(search, (5, 5), 1.5)
+            similarity = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)
+            if similarity.max() >= 0.63:
+                # A missing band must not move selection up into the cockpit.
+                if start - bands[i - 1][0] > 1.5 * (below - start):
+                    return None
+                return i - 1
+        # Older HUD strips can end just after the third line.
+        return 2
+
     @classmethod
     def _navigation_row_images(cls, images):
-        """Isolate HUD row three before any glyph or text engine reads coordinates.
-
-        Detect on the binary HUD, then map the same bounds to every pass,
-        including the native-resolution BGR image used by Paddle. Do not
-        fall back to a different row when the third row cannot be located.
-        """
+        """Isolate one HUD row for every pass, including native-resolution BGR."""
         binary = images.get('otsu')
         if binary is None:
             binary = images.get('adaptive')
         bands = cls._find_text_rows(binary)
-        if len(bands) < 3:
+        index = cls._navigation_row_index(binary, bands)
+        if index is None:
             return None
-        y0, y1 = bands[2]
-        # Mid-gap padding cannot include glyphs from adjacent HUD rows.
-        y0 = max(y0 - 4, (bands[1][1] + y0) // 2)
-        next_start = bands[3][0] if len(bands) > 3 else binary.shape[0]
-        y1 = min(y1 + 4, (y1 + next_start) // 2)
+        y0, y1 = bands[index]
+        # A fixed 4 px margin clips the space around 4K glyphs and can
+        # cause Tesseract to lose a unit. Never cross the inter-row gap.
+        padding = max(4, round((y1 - y0) / 6))
+        y0 = max(y0 - padding, (bands[index - 1][1] + y0) // 2)
+        next_start = bands[index + 1][0] if index + 1 < len(bands) else binary.shape[0]
+        y1 = min(y1 + padding, (y1 + next_start) // 2)
         reference_height = binary.shape[0]
         selected = {}
         for name, source in images.items():
@@ -869,6 +925,27 @@ class OCRProcessor:
             end = (y1 * height + reference_height - 1) // reference_height
             selected[name] = source[start:end, :]
         return selected
+
+    @staticmethod
+    def _white_text_pass(raw, otsu):
+        """Recover fine strokes that can split a 4K '1' into two digits.
+
+        Threshold the white HUD at native resolution, before interpolation.
+        Only use it when the resulting glyph mask agrees with segmentation.
+        Bright sky, low contrast and coloured text keep the normal passes.
+        """
+        if raw is None or otsu is None or raw.ndim != 3 or raw.shape[2] != 3:
+            return None
+        mask = cv2.inRange(raw, (230, 230, 230), (255, 255, 255))
+        if not 0.02 < cv2.countNonZero(mask) / mask.size < 0.35:
+            return None
+        reference = cv2.resize(otsu, (mask.shape[1], mask.shape[0]), interpolation=cv2.INTER_AREA)
+        reference = cv2.threshold(reference, 127, 255, cv2.THRESH_BINARY)[1]
+        overlap = cv2.countNonZero(cv2.bitwise_and(mask, reference))
+        if overlap < 0.60 * cv2.countNonZero(cv2.bitwise_or(mask, reference)):
+            return None
+        scale = otsu.shape[1] / mask.shape[1]
+        return cv2.resize(mask, None, fx=scale, fy=scale)
 
     def extract_data(self, images):
         logger.debug(
@@ -888,6 +965,10 @@ class OCRProcessor:
         self._enhanced_image = images.pop('enhanced', None)
         raw_image = images.pop('raw', None)
         tesseract_images = {k: v for k, v in images.items() if k in ('otsu', 'adaptive')}
+        if self.engine == "tesseract":
+            white = self._white_text_pass(raw_image, images.get("otsu"))
+            if white is not None:
+                tesseract_images = {"white": white, **tesseract_images}
 
         # full_text mode: skip NCC/ONNX entirely and run the configured text
         # engine on whichever image source it prefers. Paddle gets the raw BGR
@@ -1108,6 +1189,8 @@ class OCRProcessor:
                     continue
                 zone_match = _RE_ZONE_NAME.match(line)
                 zone_name = zone_match.group(1).strip() if zone_match else ""
+                if _is_instance_position(zone_name, line):
+                    continue
                 normalized = _normalize_ooc_line(line)
                 coords = self._extract_coords_from_line(normalized, tag)
                 if coords is None:
@@ -1185,6 +1268,8 @@ class OCRProcessor:
         score = 0
 
         for line in lines:
+            if _RE_POS_SYSTEM_FRAME.search(line):
+                data["_excluded_frame"] = True
             if "Zone:" in line and "SolarSystem" in line:
                 logger.debug(f"[{pass_name}] Zone line detected: {line}")
                 zone_match = _RE_ZONE.search(line)
@@ -1209,6 +1294,9 @@ class OCRProcessor:
                 # Extract the zone name = everything before "Pos:"
                 zone_match = _RE_ZONE_NAME.match(line)
                 zone_name = zone_match.group(1).strip() if zone_match else ""
+                if _is_instance_position(zone_name, line):
+                    data["_excluded_frame"] = True
+                    continue
                 logger.debug(f"[{pass_name}] Zone line: zone={zone_name!r} | {line[:120]}")
 
                 # Phase D: prefer the once-per-frame NCC result cached by
@@ -1444,6 +1532,11 @@ class OCRProcessor:
             score, data = future.result()
             pass_results.append((pass_name, score, data))
 
+        # A digits-only ONNX result cannot overrule a frame exclusion.
+        # All recognition passes looked at the same physical row.
+        if any(data.get("_excluded_frame") for _, _, data in pass_results):
+            return self._empty_data()
+
         # F5 — add ONNX/NCC as a third vote when it produced coords this frame.
         # The score (0.85) is above the typical Tesseract-pass score so that on
         # disagreement it tips the consensus toward ONNX. Other fields (ooc,
@@ -1468,6 +1561,17 @@ class OCRProcessor:
                 f"Y={consensus_data['y']:.4f} Z={consensus_data['z']:.4f}"
             )
             return consensus_data
+
+        # A spurious extra digit at startup can seed the tracking filter
+        # thousands of kilometres away. Wait for a new frame if independent
+        # text passes disagree catastrophically and there is no consensus.
+        if "white" in images:
+            reads = [data for _, _, data in pass_results if data.get("x") is not None]
+            if len(reads) > 1 and any(
+                abs(row[axis] - reads[0][axis]) > _ONNX_SANITY_TOL_KM
+                for row in reads[1:] for axis in ("x", "y", "z")
+            ):
+                return self._empty_data()
 
         # Fallback: best score.
         best_data = None

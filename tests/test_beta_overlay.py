@@ -185,6 +185,20 @@ def test_same_displacement_is_allowed_at_speed(overlay):
     assert overlay.current_data["x"] == .15
 
 
+def test_nyx_coordinate_digit_insertion_is_rejected_across_hud_spelling_changes(overlay, records):
+    t = time.monotonic() - .4
+    pilot(overlay, t)
+    overlay.nav.set_target(332, -948, 36, "Test", "nyx1", "surface")
+    for offset, x, zone in [(0, 331.1746, "7one:nvxi"), (.2, 3312.1746, "Zone:_nvxil"),
+                            (.4, 331.1746, "Zone:nyx1")]:
+        overlay._on_worker_result(dict(x=x, y=-947.9768, z=35.537, ooc=zone, t_capture=t + offset))
+    first, rejected, recovered = records()
+    assert first["brg_deg"] is not None
+    assert rejected["reason"] == "telemetry_speed"
+    assert recovered["brg_deg"] == pytest.approx(first["brg_deg"])
+    assert overlay.current_data["x"] == 331.1746
+
+
 def test_kalman_rejection_cannot_publish_or_cache_bad_fix(overlay, monkeypatch):
     t = time.monotonic() - .4
     pilot(overlay, t)
