@@ -5,8 +5,25 @@ Handles reading and writing of the config.ini file.
 import configparser
 import os
 import logging
+import sys
 
 logger = logging.getLogger(__name__)
+
+
+def read_tesseract_path(config):
+    """Read the executable override, including legacy profiles loaded before migration."""
+    try:
+        path = config.get('OCR', 'tesseract_path', fallback='')
+    except configparser.InterpolationError:
+        # A manually written path may contain an unescaped percent sign.
+        path = config.get('OCR', 'tesseract_path', raw=True, fallback='')
+    path = path.strip()
+    # Older builds sometimes seeded a macOS/Linux default on Windows.
+    if sys.platform == 'win32' and path in (
+        '/opt/homebrew/bin/tesseract', '/usr/local/bin/tesseract', '/usr/bin/tesseract',
+    ):
+        return ''
+    return path
 
 
 class ConfigManager:
@@ -99,7 +116,7 @@ class ConfigManager:
 
         if not self.config.has_section('OCR'):
             self.config.add_section('OCR')
-            self.config.set('OCR', 'tesseract_path', r'C:\Program Files\Tesseract-OCR\tesseract.exe')
+            self.config.set('OCR', 'tesseract_path', '')
             self.config.set('OCR', 'scan_interval_ms', '200')
 
         if not self.config.has_section('Overlay'):
@@ -130,11 +147,7 @@ class ConfigManager:
         self.save()
 
     def _migrate(self):
-        """Add any keys missing from the user config (new options added in later versions).
-
-        Called on every startup after load(). Only adds missing sections/keys;
-        never overwrites existing user values. Saves once if anything was added.
-        """
+        """Fill missing defaults and retire obsolete OCR settings in a single save."""
         # Canonical defaults: {section: {key: default_value}}
         DEFAULTS = {
             'Logging': {
@@ -157,15 +170,13 @@ class ConfigManager:
                 'poi_management': 'True',
             },
             'OCR': {
-                'tesseract_path': r'C:\Program Files\Tesseract-OCR\tesseract.exe',
+                'tesseract_path': '',
                 'scan_interval_ms': '200',
                 'glyph_engine': 'onnx',
                 'onnx_model_path': 'models/spacedrive_ocr.onnx',
                 'onnx_classes_path': 'models/spacedrive_ocr.classes.json',
                 'onnx_confidence_threshold': '0.85',
-                'text_engine': 'tesseract',
                 'pipeline_mode': 'hybrid',
-                'paddle_device': 'cpu',
             },
             'Settings': {
                 'refresh_interval_ms': '200',
@@ -206,19 +217,29 @@ class ConfigManager:
             },
         }
 
-        added = False
+        changed = False
         for section, keys in DEFAULTS.items():
             if not self.config.has_section(section):
                 self.config.add_section(section)
                 logger.info(f"[migrate] Added missing section [{section}]")
-                added = True
+                changed = True
             for key, default in keys.items():
                 if not self.config.has_option(section, key):
                     self.config.set(section, key, default)
                     logger.info(f"[migrate] Added missing key [{section}] {key} = {default!r}")
-                    added = True
+                    changed = True
 
-        if added:
+        # The text recognizer is always Tesseract. Keep the independent
+        # hybrid/full-text choice, glyph classifier, model paths and tuning.
+        for key in self.config.options('OCR'):
+            if key in ('engine', 'text_engine') or key.startswith('paddle_'):
+                self.config.remove_option('OCR', key)
+                changed = True
+        if self.config.get('OCR', 'tesseract_path', raw=True) and not read_tesseract_path(self.config):
+            self.config.set('OCR', 'tesseract_path', '')
+            changed = True
+
+        if changed:
             self.save()
 
     # Quick-access methods for frequently used settings
@@ -281,26 +302,13 @@ class ConfigManager:
             self.config.add_section('OCR')
         self.config.set('OCR', 'scan_interval_ms', str(interval_ms))
 
-    def get_ocr_engine(self):
-        """Return the text OCR engine to use ('tesseract' or 'paddle').
+    def get_tesseract_path(self):
+        return read_tesseract_path(self.config)
 
-        Reads the new key `text_engine` first, falling back to the legacy
-        `engine` key for backward compatibility with pre-Paddle configs.
-        """
-        value = self.config.get(
-            'OCR', 'text_engine',
-            fallback=self.config.get('OCR', 'engine', fallback='tesseract'),
-        ).lower()
-        return value if value in ('tesseract', 'paddle') else 'tesseract'
-
-    def set_ocr_engine(self, engine):
-        """Set the OCR engine to use. Writes to `text_engine` and clears the
-        legacy `engine` key so the new value is unambiguous."""
-        if not self.config.has_section('OCR'):
-            self.config.add_section('OCR')
-        self.config.set('OCR', 'text_engine', engine.lower())
-        if self.config.has_option('OCR', 'engine'):
-            self.config.remove_option('OCR', 'engine')
+    def set_tesseract_path(self, path):
+        """Set a custom executable, or leave empty for automatic detection."""
+        value = (path or '').strip().strip('"')
+        self.config.set('OCR', 'tesseract_path', value.replace('%', '%%'))
 
     def get_pipeline_mode(self):
         """Return the OCR pipeline mode: 'hybrid' (NCC/ONNX + text engine
@@ -312,53 +320,6 @@ class ConfigManager:
         if not self.config.has_section('OCR'):
             self.config.add_section('OCR')
         self.config.set('OCR', 'pipeline_mode', mode.lower())
-
-    def get_paddle_device(self):
-        """Return the device PaddleOCR should run on ('cpu' or 'gpu')."""
-        value = self.config.get('OCR', 'paddle_device', fallback='cpu').lower()
-        return value if value in ('cpu', 'gpu') else 'cpu'
-
-    def set_paddle_device(self, device):
-        if not self.config.has_section('OCR'):
-            self.config.add_section('OCR')
-        self.config.set('OCR', 'paddle_device', device.lower())
-
-    def get_paddle_model_dir(self):
-        """Return the fine-tuned PaddleOCR recognition model dir (empty = use
-        the official pretrained model)."""
-        return self.config.get('OCR', 'paddle_model_dir', fallback='')
-
-    def set_paddle_model_dir(self, path):
-        if not self.config.has_section('OCR'):
-            self.config.add_section('OCR')
-        self.config.set('OCR', 'paddle_model_dir', path or '')
-
-    def get_paddle_lang(self):
-        return self.config.get('OCR', 'paddle_lang', fallback='en')
-
-    def get_paddle_min_confidence(self):
-        """Per-line Paddle confidence floor. Lines below are dropped before
-        regex parsing. 0.0 disables the filter."""
-        try:
-            value = self.config.getfloat(
-                'OCR', 'paddle_min_confidence', fallback=0.30,
-            )
-        except Exception:
-            return 0.30
-        return max(0.0, min(1.0, value))
-
-    def set_paddle_min_confidence(self, threshold):
-        if not self.config.has_section('OCR'):
-            self.config.add_section('OCR')
-        self.config.set(
-            'OCR', 'paddle_min_confidence',
-            str(max(0.0, min(1.0, float(threshold)))),
-        )
-
-    def set_paddle_lang(self, lang):
-        if not self.config.has_section('OCR'):
-            self.config.add_section('OCR')
-        self.config.set('OCR', 'paddle_lang', lang)
 
     def get_tesseract_lang(self):
         """Tesseract language pack to use (`eng` is the stock pretrained

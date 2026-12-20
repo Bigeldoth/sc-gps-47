@@ -13,7 +13,7 @@ __pycache__/
 venv/
 env/
 .env/
-.venv-paddle/
+.venv-*/
 
 # IDE and Editor files
 .vscode/
@@ -44,13 +44,13 @@ user_poi.json
 # Runtime logs folder (app log + per-session navigation telemetry) — local-only
 logs/
 
-# PaddleOCR diagnostic runs (captured frames + summaries) — local-only
+# Local OCR diagnostic runs (captured frames + summaries) — local-only
 diagnostics/
 
 # Debug OCR captures dumped by capture.py when save_ocr_images=True
 debug_capture_*.png
 
-# Test screenshot used for paddle_diagnose (~3 MB binary)
+# Local OCR test image
 sample.bmp
 
 # Gameplay capture videos used for offline OCR/training datasets — local-only

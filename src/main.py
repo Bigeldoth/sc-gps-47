@@ -3,7 +3,6 @@ import os
 import math
 import time
 import logging
-import threading
 import configparser
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QLabel, QVBoxLayout,
                              QWidget, QFrame, QSystemTrayIcon, QMenu,
@@ -14,6 +13,7 @@ from PyQt6.QtGui import QIcon, QAction, QFontDatabase, QFont
 from app_paths import user_data_dir, bundle_dir
 from ui.widgets import SignalBarsWidget
 from capture import ScreenCapture, CaptureMonitorUnavailable
+from pytesseract import TesseractNotFoundError
 from ocr import OCRProcessor
 from navigation import (
     NavigationEngine,
@@ -23,7 +23,7 @@ from navigation import (
     _normalize_zone,
     _zones_match,
 )
-from config_manager import ConfigManager
+from config_manager import ConfigManager, read_tesseract_path
 from hotkey_listener import HotkeyListener
 from velocity_tracker import VelocityTracker
 from flight_credentials import load_passphrase
@@ -149,45 +149,22 @@ def _padek_interp(stops, age_s):
 
 def _build_ocr_processor(cfg):
     """Reads the [OCR] section of `cfg` and returns a fresh OCRProcessor."""
-    ocr_engine = cfg.get(
-        'OCR', 'text_engine',
-        fallback=cfg.get('OCR', 'engine', fallback='tesseract'),
-    )
-    glyph_engine = cfg.get('OCR', 'glyph_engine', fallback='ncc')
-    pipeline_mode = cfg.get('OCR', 'pipeline_mode', fallback='hybrid')
-    paddle_device = cfg.get('OCR', 'paddle_device', fallback='cpu')
-    paddle_model_dir = cfg.get('OCR', 'paddle_model_dir', fallback='')
-    paddle_lang = cfg.get('OCR', 'paddle_lang', fallback='en')
-    try:
-        paddle_min_confidence = float(cfg.get(
-            'OCR', 'paddle_min_confidence', fallback='0.30'))
-    except ValueError:
-        paddle_min_confidence = 0.30
     tesseract_lang = (cfg.get('OCR', 'tesseract_lang', fallback='eng') or 'eng').strip()
     tesseract_tessdata_dir = (cfg.get(
         'OCR', 'tesseract_tessdata_dir', fallback='') or '').strip()
-    ocr = OCRProcessor(
-        engine=ocr_engine,
-        glyph_engine=glyph_engine,
+    return OCRProcessor(
+        tesseract_path=read_tesseract_path(cfg) or None,
+        glyph_engine=cfg.get('OCR', 'glyph_engine', fallback='ncc'),
         onnx_model_path=cfg.get('OCR', 'onnx_model_path',
                                 fallback='models/spacedrive_ocr.onnx'),
         onnx_classes_path=cfg.get('OCR', 'onnx_classes_path',
                                   fallback='models/spacedrive_ocr.classes.json'),
         onnx_confidence_threshold=float(cfg.get(
             'OCR', 'onnx_confidence_threshold', fallback='0.85')),
-        pipeline_mode=pipeline_mode,
-        paddle_device=paddle_device,
-        paddle_model_dir=paddle_model_dir,
-        paddle_lang=paddle_lang,
-        paddle_min_confidence=paddle_min_confidence,
+        pipeline_mode=cfg.get('OCR', 'pipeline_mode', fallback='hybrid'),
         tesseract_lang=tesseract_lang,
         tesseract_tessdata_dir=tesseract_tessdata_dir,
     )
-    logger.info(
-        "OCR engine initialized: text=%s glyphs=%s mode=%s device=%s",
-        ocr_engine, glyph_engine, pipeline_mode, paddle_device,
-    )
-    return ocr
 
 
 class GPSWorker(QObject):
@@ -195,7 +172,6 @@ class GPSWorker(QObject):
     capture_region_changed = pyqtSignal(object)
     reload_requested = pyqtSignal()
     stopped = pyqtSignal()
-    engine_ready = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -204,6 +180,7 @@ class GPSWorker(QObject):
         self.capture = None
         self.ocr = None
         self._ocr_config_signature = None
+        self._tesseract_missing = False
         self._running = True
         self._capture_epoch = 0
         self._capture_generation = 0
@@ -264,10 +241,12 @@ class GPSWorker(QObject):
                 return
             if self.capture.availability_error:
                 raise CaptureMonitorUnavailable(self.capture.availability_error)
+            if self._tesseract_missing:
+                self._report_missing_tesseract()
+                return
             if self.ocr is None:
                 self.ocr = _build_ocr_processor(config)
                 self._ocr_config_signature = self._ocr_settings_signature()
-                self.engine_ready.emit()
                 # Engine initialization can take seconds. Revalidate topology
                 # before the first fresh frame, rather than OCR an old image.
                 self.capture.refresh_region()
@@ -280,6 +259,10 @@ class GPSWorker(QObject):
             # thread can derive velocity from measurement time, not handling time.
             data["t_capture"] = t_capture
             self._emit_result(data)
+        except TesseractNotFoundError:
+            logger.error("Tesseract not found. Install Tesseract and save OCR settings to retry.")
+            self._tesseract_missing = True
+            self._report_missing_tesseract()
         except CaptureMonitorUnavailable as exc:
             if self._announce_capture_source():
                 return
@@ -299,6 +282,15 @@ class GPSWorker(QObject):
             else:
                 logger.error(f"GPS worker error: {e}")
             self._emit_result({"x": None, "y": None, "z": None, "location": "Unknown", "error": str(e), "t_capture": time.monotonic()})
+
+    def _report_missing_tesseract(self):
+        # Keep acknowledging scans so the UI stays responsive until Settings
+        # is saved, without starting a failing OCR process every 200 ms.
+        self._emit_result({
+            'x': None, 'y': None, 'z': None, 'location': 'Unknown',
+            'error': 'Tesseract not found', 'tesseract_missing': True,
+            't_capture': time.monotonic(),
+        })
 
     @pyqtSlot(int, int)
     def acknowledge_capture_region(self, epoch, generation):
@@ -341,21 +333,25 @@ class GPSWorker(QObject):
             # Re-read both paths (bundle defaults + user override), same
             # precedence as the initial boot read above.
             config.read([_bundle_config_path, _user_config_path], encoding="utf-8-sig")
+            retry = self._tesseract_missing
+            self._tesseract_missing = False
             if self.ocr is None:
                 return
             signature = self._ocr_settings_signature()
-            if signature == self._ocr_config_signature:
+            if not retry and signature == self._ocr_config_signature:
                 return
             old = self.ocr
             new_ocr = _build_ocr_processor(config)
             self.ocr = new_ocr
             self._ocr_config_signature = signature
-            self.engine_ready.emit()
             try:
                 old.shutdown()
             except Exception as exc:
                 logger.warning("Old OCR shutdown failed: %s", exc)
             logger.info("OCR processor reloaded after Options save")
+        except TesseractNotFoundError:
+            self._tesseract_missing = True
+            logger.error("Tesseract not found after reloading OCR settings")
         except Exception as exc:
             logger.error("OCR reload failed: %s", exc)
 
@@ -1072,31 +1068,12 @@ class GPSOverlay(QMainWindow):
         self._overlay_message = (text, time.monotonic() + duration_s)
         self._refresh_nav_label()
 
-    def _check_engine_fallback(self):
-        """Warn (tray + overlay) when the configured OCR text engine fell back
-        to another — e.g. Paddle selected but its sidecar venv isn't installed,
-        so the app is silently running on Tesseract."""
-        ocr = getattr(self._worker, "ocr", None)
-        reason = getattr(ocr, "fallback_reason", None) if ocr is not None else None
-        if not reason:
-            return
-        logger.warning("OCR engine fallback surfaced to user: %s", reason)
-        self._show_overlay_message(reason, duration_s=8.0)
-        try:
-            self.tray_icon.showMessage(
-                "OCR engine fallback", reason,
-                QSystemTrayIcon.MessageIcon.Warning, 6000,
-            )
-        except Exception:
-            pass
-
     def _setup_worker_thread(self):
         self._worker_thread = QThread()
         self._worker = GPSWorker()
         self._worker.moveToThread(self._worker_thread)
         self.trigger_worker.connect(self._worker.process)
         self._worker.result_ready.connect(self._on_worker_result)
-        self._worker.engine_ready.connect(self._check_engine_fallback)
         self._worker.capture_region_changed.connect(
             self._on_capture_region_changed, Qt.ConnectionType.QueuedConnection
         )
@@ -1224,8 +1201,10 @@ class GPSOverlay(QMainWindow):
         if t_capture is None:
             t_capture = time.monotonic()
 
+        if data.get("tesseract_missing"):
+            self.pos_label.setText("Tesseract not found\nCheck Settings > OCR")
         if "error" in data:
-            # Don't touch displayed text — it will age via color.
+            # Keep the last reading on transient capture or recognition failures.
             self._coast_guidance(t_capture)
             self._record_telemetry(data, "no_read", flight, reason="ocr_error")
             self._refresh_pos_color()
@@ -2300,7 +2279,7 @@ class GPSOverlay(QMainWindow):
             self._apply_compact_mode(compact_mode)
             logger.info(f"Compact mode {'enabled' if compact_mode else 'disabled'}")
 
-        # Hot-reload the OCR processor so an engine/mode/device change in
+        # Hot-reload the OCR processor so a Tesseract or glyph setting change in
         # Options takes effect on the next tick — no app restart needed.
         try:
             self._worker.reload_requested.emit()
@@ -2516,21 +2495,5 @@ if __name__ == "__main__":
 
     overlay = GPSOverlay()
     overlay.show()
-
-    # Warm the engine-detection cache off the UI thread so the first Options
-    # dialog open (Shift+F2) does not block on nvidia-smi / sidecar-venv probes.
-    # Results are memoised in engine_installer; the Engine Manager invalidates
-    # them after an install/uninstall via reset_detection_cache().
-    def _warm_engine_detection():
-        try:
-            from engine_installer import detect_cuda, detect_gpu_paddle_status
-            detect_cuda()
-            detect_gpu_paddle_status()
-        except Exception:
-            logger.debug("engine detection warm-up failed", exc_info=True)
-
-    threading.Thread(
-        target=_warm_engine_detection, name="engine-detect-warmup", daemon=True
-    ).start()
 
     sys.exit(app.exec())

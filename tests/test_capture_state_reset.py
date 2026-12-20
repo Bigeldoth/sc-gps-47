@@ -12,7 +12,6 @@ from ocr import OCRProcessor
 
 def test_source_reset_forces_recognition_of_an_identical_frame():
     processor = OCRProcessor.__new__(OCRProcessor)
-    processor.engine = "tesseract"
     processor.pipeline_mode = "hybrid"
     processor.reset_capture_state()
     processor._try_ncc_full_extraction = lambda *args: None

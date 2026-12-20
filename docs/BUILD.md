@@ -9,10 +9,8 @@
 
 That single command runs PyInstaller (one-folder bundle into `dist\spaceDrive\`)
 then Inno Setup (wraps the bundle into a Windows installer in `dist\`). The
-installer downloads Tesseract OCR on first run if it's not already on the
-machine, and the in-app *Engine Manager* takes care of PaddleOCR (CPU/GPU)
-post-install — including auto-downloading Python 3.12 for the sidecar venv
-when needed.
+installer downloads Tesseract OCR if it is missing. The bundle includes
+the ONNX glyph classifier and NCC templates.
 
 ### Prerequisites on the build host
 
@@ -43,16 +41,14 @@ perfect for validating the installer on a clean system.
   it silently
 - App launches without an existing Python on the machine (PyInstaller bundles
   its own runtime)
-- Default OCR works out of the box (Tesseract + NCC + ONNX)
-- If you click *Options → Manage engines… → Install PaddleOCR (CPU)* inside
-  the Sandbox, Engine Manager downloads Python 3.12 from python.org, runs the
-  silent installer, then provisions `%LOCALAPPDATA%\SpaceDrive\.venv-paddle\`.
+- Verify recognition with a static HUD capture in hybrid mode (ONNX or NCC
+  with Tesseract fallback) and full-text mode (Tesseract only).
+- For an upgrade test, start with an older profile. Confirm that SpaceDrive
+  uses Tesseract for text recognition and preserves the user's glyph settings,
+  navigation mode, hotkeys and saved POIs.
 
 ### What the Sandbox CANNOT validate
 
-- **PaddleOCR GPU / Blackwell**: Windows Sandbox has no NVIDIA driver
-  passthrough, so CUDA is unavailable inside the VM. Test those installer
-  paths on a real machine with a GPU.
 - **Hotkey overlay over Star Citizen**: SC is not installed in the Sandbox.
   The app launches and the Options dialog is fully functional, but you
   cannot exercise the live OCR loop there.
@@ -78,16 +74,13 @@ Close the Sandbox window to discard everything.
 | ONNX glyph classifier | `models\spacedrive_ocr.onnx` | `C:\Program Files\SpaceDrive\_internal\models\` |
 | NCC templates | `data\templates\` | `C:\Program Files\SpaceDrive\_internal\data\` |
 | Default `config.ini` and immutable `VERSION` | Repository files | `C:\Program Files\SpaceDrive\_internal\` |
-| Sidecar provisioners and update helper | `scripts\paddle_worker.py`, `scripts\install_paddle.ps1`, `scripts\apply_update.ps1` | `C:\Program Files\SpaceDrive\_internal\scripts\` |
+| Delta update helper | `scripts\apply_update.ps1` | `C:\Program Files\SpaceDrive\_internal\scripts\` |
 | Tesseract OCR | Downloaded from UB-Mannheim during install | `C:\Program Files\Tesseract-OCR\` |
 
-What the installer does **NOT** ship (handled in-app post-install):
-
-| Component | Trigger | Lives at |
-|---|---|---|
-| Python 3.12 (for Paddle sidecar) | First *Install PaddleOCR* click | per-user (no admin) |
-| `.venv-paddle/` + paddleocr + paddlepaddle (CPU) | *Install PaddleOCR (CPU)* | `%LOCALAPPDATA%\SpaceDrive\.venv-paddle\` |
-| `.venv-paddle/` + paddlepaddle-gpu | *Install PaddleOCR (GPU)* or *(Blackwell)* | same |
+Full upgrades remove the two obsolete OCR helper scripts from the application
+bundle. The delta updater removes them through the file list for the previous
+version. Both paths preserve existing user data and any optional Python
+environments installed separately by older versions.
 
 ---
 
@@ -97,8 +90,6 @@ What the installer does **NOT** ship (handled in-app post-install):
 
 ```
 SpaceDrive\
-├── .venv-paddle\         # PaddleOCR sidecar (Python 3.12)        [optional]
-├── downloads\            # Python 3.12 installer cache             [transient]
 ├── config.ini            # User overrides (read-write)             [first run]
 ├── data\user_poi.json    # User-defined POIs                       [first run]
 ├── updates\             # Downloaded updates and transaction backups
@@ -151,7 +142,7 @@ source files, and refuses a tag already attached to a different commit.
 python tools/versioning.py check
 python tools/versioning.py snapshot-build
 python -m PyInstaller --clean spaceDrive.spec
-# → dist\spaceDrive\spaceDrive.exe + sidecar files
+# → dist\spaceDrive\spaceDrive.exe + runtime files
 python tools/versioning.py record-bundle
 
 # 2. Inno Setup
@@ -259,7 +250,6 @@ nothing is uploaded.** Tags do not trigger a second publication workflow.
   `debug_capture_*.png` next to the log on each scan.
 - Replay a static capture without the game:
   `[Debug] test_screenshot = path\to\screenshot.png` in `config.ini`.
-- Sidecar Paddle logs: lines prefixed with `paddle |` in `logs/spacedrive.log`.
 
 ---
 
@@ -269,5 +259,4 @@ nothing is uploaded.** Tags do not trigger a second publication workflow.
 python -m pytest tests/ -v
 ```
 
-Covers navigation, bearing, velocity, metadata parsing, and the Paddle service
-client (mocked subprocess).
+Covers HUD recognition, navigation, bearing, velocity, telemetry and updates.

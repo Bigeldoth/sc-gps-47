@@ -27,7 +27,6 @@ def cfg(tmp_path, monkeypatch):
 def dialog(cfg, monkeypatch):
     app = QApplication.instance() or QApplication([])
     monkeypatch.setattr(options, "list_capture_monitors", lambda: [])
-    monkeypatch.setattr(options.OptionsWindow, "_start_gpu_availability_probe", lambda self: None)
     monkeypatch.setattr(options.flight_credentials, "load_passphrase", lambda: "fixture")
     monkeypatch.setattr(options.flight_credentials, "save_passphrase", lambda _: pytest.fail("unexpected write"))
     monkeypatch.setattr(QMessageBox, "information", lambda *args: None)

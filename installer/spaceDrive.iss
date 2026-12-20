@@ -2,8 +2,7 @@
 ;
 ; Wraps the PyInstaller one-folder output (dist\spaceDrive\) into a single
 ; .exe installer. Downloads + installs Tesseract OCR (UB-Mannheim) silently
-; if not already present. PaddleOCR is installed post-install via the in-app
-; Engine Manager.
+; if not already present.
 ;
 ; Build:
 ;   1. python -m PyInstaller --clean spaceDrive.spec        (-> dist\spaceDrive\)
@@ -69,6 +68,12 @@ Name: "french";  MessagesFile: "compiler:Languages\French.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+
+[InstallDelete]
+; Full upgrades remove only these obsolete scripts shipped by older bundles.
+; Leave all user-managed files under %LOCALAPPDATA%\SpaceDrive untouched.
+Type: files; Name: "{app}\_internal\scripts\install_paddle.ps1"
+Type: files; Name: "{app}\_internal\scripts\paddle_worker.py"
 
 [Files]
 ; PyInstaller one-folder bundle (must be built first: python -m PyInstaller --clean spaceDrive.spec)
@@ -201,8 +206,7 @@ begin
       end;
     end;
 
-    // Ensure the user data dir exists. The app will populate it (sidecar
-    // venvs, user POIs, logs) on first launch.
+    // The app populates the user data directory with settings, POIs and logs.
     UserDataPath := ExpandConstant('{localappdata}\SpaceDrive');
     if not DirExists(UserDataPath) then begin
       if CreateDir(UserDataPath) then
@@ -212,8 +216,3 @@ begin
     end;
   end;
 end;
-
-[UninstallDelete]
-; Leave %LOCALAPPDATA%\SpaceDrive\ alone by default - it contains user POIs
-; and the sidecar venvs the user may want to reuse after a reinstall. Add a
-; line here if you want to nuke it on uninstall.

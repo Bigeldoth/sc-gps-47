@@ -157,9 +157,47 @@ def test_monitor_change_resets_ocr_cache_without_rebuilding_models(overlay_modul
     assert factory.call_count == 1
     ocr.reset_capture_state.assert_called_once()
     overlay_module.config.add_section('OCR')
-    overlay_module.config.set('OCR', 'text_engine', 'paddle')
+    overlay_module.config.set('OCR', 'tesseract_lang', 'custom')
     worker._reload_ocr()
     assert factory.call_count == 2
+
+
+def test_missing_tesseract_waits_for_settings_and_recovers(overlay_module, monkeypatch):
+    worker, source, ocr = make_worker(overlay_module, monkeypatch)
+    factory = Mock(side_effect=[overlay_module.TesseractNotFoundError(), ocr])
+    monkeypatch.setattr(overlay_module, "_build_ocr_processor", factory)
+    changes, results = [], []
+    worker.capture_region_changed.connect(changes.append)
+    worker.result_ready.connect(results.append)
+    worker.process()
+    acknowledge(worker, changes[-1])
+    worker.process()
+    assert factory.call_count == 1 and not source.grabs
+    assert len(results) == 2 and all(r["tesseract_missing"] for r in results)
+    worker._reload_ocr()
+    worker.process()
+    assert factory.call_count == 2 and results[-1]["x"] == 1.0
+    worker.stop()
+
+
+def test_legacy_text_settings_cannot_override_glyph_model_or_tesseract(overlay_module, monkeypatch):
+    cfg = overlay_module.config
+    cfg.read_dict({"OCR": {
+        "text_engine": "paddle", "paddle_device": "gpu",
+        "tesseract_path": "D:/My OCR/tesseract.exe", "tesseract_lang": "eng",
+        "pipeline_mode": "hybrid", "glyph_engine": "onnx",
+        "onnx_model_path": "custom.onnx", "onnx_classes_path": "classes.json",
+        "onnx_confidence_threshold": "0.91",
+    }})
+    factory = Mock()
+    monkeypatch.setattr(overlay_module, "OCRProcessor", factory)
+    overlay_module._build_ocr_processor(cfg)
+    factory.assert_called_once_with(
+        tesseract_path="D:/My OCR/tesseract.exe", glyph_engine="onnx",
+        onnx_model_path="custom.onnx", onnx_classes_path="classes.json",
+        onnx_confidence_threshold=0.91, pipeline_mode="hybrid",
+        tesseract_lang="eng", tesseract_tessdata_dir="",
+    )
 
 
 def test_disconnected_selection_clears_region_and_recovers_after_new_ack(overlay_module, monkeypatch):

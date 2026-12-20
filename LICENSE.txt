@@ -19,7 +19,7 @@ products. They are not part of this license and may carry their own
 terms and pricing.
 
 Third-party components bundled or downloaded by the installer (e.g.
-Tesseract OCR, Python 3.12 runtime, PaddleOCR) remain governed by
+Tesseract OCR, the Python runtime, ONNX Runtime) remain governed by
 their own licenses.
 
 By installing SpaceDrive GPS you agree to the terms of the GNU GPL

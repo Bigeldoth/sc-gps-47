@@ -79,8 +79,8 @@ instrument trace, the tool interpolates speed between recorded samples.
 ## Features
 
 ### Robust OCR reading
-- **NCC-first** glyph classifier (pure NumPy template matching, or ONNX `TinyGlyphCNN`) runs once per frame on the CLAHE-enhanced grayscale. Segmentation is performed on a binary `otsu` pass (reliable bounding boxes); classification is performed on the gradient-rich grayscale (preserves fine character detail).
-- **Tesseract OEM3 fallback** on 2 binary thresholding passes (Otsu / adaptive) in parallel, used for zone names and metadata. Skipped entirely once NCC reconstructs coordinates.
+- **Hybrid OCR** identifies characters with the bundled ONNX `TinyGlyphCNN` model or NCC template matching. It locates glyphs on the Otsu image and classifies them on the enhanced grayscale image.
+- **Tesseract** reads the navigation row using parallel Otsu and adaptive passes, plus a white-text pass when available. Hybrid mode skips this step when the glyph stage recovers both coordinates and zone. Full-text mode uses Tesseract alone.
 - **Strict 3-4 decimal regex**: rejects degraded readings that caused ~17 m errors on saved POIs.
 - **Post-OCR normalization**: fixes common artifacts (`Pos:_`, variants `lkm/Km/kn`, parasitic underscores).
 - **Capture region**: width and height scale independently with the capture
@@ -137,9 +137,9 @@ instrument trace, the tool interpolates speed between recorded samples.
 3. The wizard installs SpaceDrive into `C:\Program Files\SpaceDrive\`. If Tesseract OCR is not already present, it is automatically downloaded from UB-Mannheim and installed silently — no extra step on your side.
 4. Launch *SpaceDrive GPS* from the Start menu.
 
-Tesseract + the ONNX glyph classifier work out of the box. **PaddleOCR** (CPU / GPU / Blackwell) is optional and can be added later from *Options → Manage engines…*; the Engine Manager will also auto-download Python 3.12 if your machine doesn't have it.
+SpaceDrive 2.0 uses Tesseract for text recognition. The installer includes the ONNX glyph classifier and NCC templates. Choose **Options → OCR** to adjust the recognition mode.
 
-User data (POIs, log, optional sidecar venvs) lives in `%LOCALAPPDATA%\SpaceDrive\` so it survives future installs.
+On the first launch after an upgrade, older profiles automatically switch to Tesseract for text recognition. Your other settings, POIs and logs stay in `%LOCALAPPDATA%\SpaceDrive\`.
 
 Requirements: Windows 10 / 11 (x64), internet during installation, ~150 MB of disk.
 
@@ -150,7 +150,6 @@ For contributors who want to run from a checkout instead of the installer.
 Prerequisites:
 - **Python 3.10–3.14** ([python.org](https://www.python.org/downloads/) — check "Add to PATH" at installation)
 - **Tesseract OCR** ([UB-Mannheim build for Windows](https://github.com/UB-Mannheim/tesseract/wiki)) installed to `C:\Program Files\Tesseract-OCR\` (auto-detected)
-- Optional **PaddleOCR**: installed on demand from *Options → Manage engines…* into a dedicated `.venv-paddle/` (Python 3.12) — see [`docs/BUILD.md`](docs/BUILD.md) for details
 
 ```powershell
 git clone https://github.com/Bigeldoth/sc-gps-47.git
@@ -217,12 +216,11 @@ Shortcuts are reconfigurable via `Shift+F2`.
 
 | Section | Key | Default value | Description |
 |---|---|---|---|
-| `[OCR]` | `text_engine` | `tesseract` | `tesseract` or `paddle`. PaddleOCR is more accurate on the HUD font but heavier — installable on demand from the Options dialog. |
-| `[OCR]` | `pipeline_mode` | `hybrid` | `hybrid` = NCC/ONNX glyph stage + text engine fallback (fast). `full_text` = skip glyphs and run the text engine alone. |
-| `[OCR]` | `paddle_device` | `cpu` | `cpu` or `gpu`. GPU requires a CUDA-enabled `paddlepaddle-gpu` build; the Options dialog disables this when no CUDA runtime is detected. |
-| `[OCR]` | `paddle_model_dir` | *(empty)* | Path to a fine-tuned PaddleOCR recognition model (see [tools/train_paddle.py](tools/train_paddle.py)). Empty → use the official PP-OCRv4 weights. |
-| `[OCR]` | `scan_interval_ms` | `50` | Interval between two captures (ms) |
-| `[Logging]` | `level` | `DEBUG` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
+| `[OCR]` | `tesseract_path` | *(empty)* | Leave blank for automatic detection or enter the path to `tesseract.exe`. |
+| `[OCR]` | `pipeline_mode` | `hybrid` | `hybrid` uses glyph recognition with Tesseract fallback. `full_text` runs Tesseract alone. |
+| `[OCR]` | `glyph_engine` | `onnx` | In hybrid mode, choose `onnx` for the bundled classifier or `ncc` for template matching. |
+| `[OCR]` | `scan_interval_ms` | `200` | Interval between two captures (ms) |
+| `[Logging]` | `level` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR` |
 | `[Debug]` | `save_ocr_images` | `False` | Saves preprocessed images (`debug_capture_*.png`) on each scan |
 
 ---
@@ -236,8 +234,8 @@ Shortcuts are reconfigurable via `Shift+F2`.
 └────────┬─────────┘
          ▼
 ┌──────────────────┐
-│ OCRProcessor     │  NCC-first: segment on Otsu, classify on enhanced grayscale
-│ (ocr.py)         │  → Tesseract fallback only for labels NCC can't reconstruct
+│ OCRProcessor     │  Hybrid: ONNX or NCC glyph recognition, then Tesseract if needed
+│ (ocr.py)         │  Full text: Tesseract alone
 └────────┬─────────┘  → strict Pos regex + range validation
          ▼
 ┌──────────────────┐

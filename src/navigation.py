@@ -50,7 +50,7 @@ def _zones_match(a, b, threshold=_ZONE_MATCH_THRESHOLD):
         return False
     if a_norm == b_norm:
         return True
-    # Containment fallback: paddle frequently truncates noisy zone reads to
+    # Containment fallback: OCR can truncate noisy zone reads to
     # the trailing landmark (`Zone:OOC_Stanton_3_ArcCorp` ↔ `ArcCorp`).
     # If one normalized name is a substring of the other AND that shared
     # segment is at least 5 chars (avoids spurious 2-char matches), treat

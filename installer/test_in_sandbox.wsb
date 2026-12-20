@@ -5,7 +5,7 @@
     What this does:
       1. Mounts <repo>/dist as C:\sandbox-input (read-only) so the installer
          and the auto-bootstrap script are visible inside the VM.
-      2. Enables networking (default) so Tesseract + Python 3.12 downloads work.
+      2. Enables networking (default) so the installer can download Tesseract.
       3. At sandbox startup, runs the auto-bootstrap script which launches
          the installer non-silent — you click Next/Next/Finish and watch.
 

@@ -13,12 +13,12 @@ Pipeline (NCC-first since Phase E):
   5. Strict Pos regex with 3-4 decimal places
   6. If the regex fails: attempt to recover the missing '.'
   7. Geographic range validation (|coord| < 30000 km)
-  8. Multi-pass consensus: if ≥2 passes converge within ±0.1 km, average;
+  8. Multi-pass consensus: if ≥2 passes converge within ±1.0 km, average;
      otherwise, best score
 
 HUD navigation uses the local row immediately above the matching absolute
 coordinate rows. Older, short captures can still use the third text row.
-All engines receive the same isolated row, independent of the Client header.
+All passes receive the same isolated row, independent of the Client header.
 Root/SolarSystem frames are still rejected. The legacy result key ``ooc``
 stores the selected row's zone for compatibility with saved POIs.
 
@@ -33,9 +33,11 @@ import re
 import cv2
 import os
 import sys
+import shutil
 import logging
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
-from app_paths import bundle_dir
+from app_paths import bundle_dir, install_dir
 from sc_ocr.templates import TemplateLibrary
 from sc_ocr.segment import find_glyph_regions
 from sc_ocr.classify import classify_batch
@@ -53,8 +55,7 @@ _RE_ZONE = re.compile(r'Zone:\s*SolarSystem[_-]?([\d\w]+?)(?:Pos|Zone|$|\s)', re
 # per axis. `(?!k)` after `m` prevents the meter branch from gobbling the
 # 'm' of 'km'.
 _RE_AXIS = r'(?:(-?\d+\.\d{3,4})\s*km|(-?\d+\.\d{1,2})\s*m(?!k))'
-# Relaxed last-axis: km allows 2-4 decimals (paddle truncates the right
-# edge sometimes), m unchanged.
+# The last axis can be clipped by the right edge of the capture.
 _RE_AXIS_LAX_LAST = r'(?:(-?\d+\.\d{2,4})\s*km|(-?\d+\.\d{1,2})\s*m(?!k))'
 
 _RE_POS = re.compile(
@@ -66,7 +67,7 @@ _RE_POS = re.compile(
     re.IGNORECASE,
 )
 # Fallback regex used only when _RE_POS fails: relaxes the third axis km
-# decimal count to 2-4 to catch paddle's right-edge truncation. First two
+# decimal count to 2-4 to handle a clipped final digit. First two
 # axes stay strict so we never match a noisy partial reading by accident.
 _RE_POS_RELAXED_LAST = re.compile(
     rf'[Pp]os:?\s*{_RE_AXIS}\s*{_RE_AXIS}\s*{_RE_AXIS_LAX_LAST}',
@@ -75,7 +76,7 @@ _RE_POS_RELAXED_LAST = re.compile(
 # Headless triple-coord regex: matches three axis blocks anywhere in the
 # string, no `Pos:` prefix required. Used ONLY as a last resort on lines
 # that already look like OOC navigation (contains an OOC zone token), to
-# recover frames where Paddle lost the 'Pos:' keyword (or rendered it as
+# recover frames where OCR lost the 'Pos:' keyword (or rendered it as
 # digits, e.g. '905').
 _RE_POS_HEADLESS = re.compile(
     rf'{_RE_AXIS}\s*{_RE_AXIS}\s*{_RE_AXIS_LAX_LAST}',
@@ -110,13 +111,10 @@ def _pos_match_to_coords(match):
     if None in (x, y, z):
         return None
     return (x, y, z)
-# Heuristic OOC line marker — covers the in-game zone names we know Paddle
-# garbles. Kept loose because Paddle never reads 'OOC' or 'Stanton' clean.
-# Variants observed in diagnostics: 'tanton', 'tantan', '5tanton', '5tantan',
-# '5taatan', '5tant0n', '513nt0n', 'StanT0n', 'cor[orp', 'A5cCorp', 'ArcCorp',
-# 'A5C5050', 'A5cC0r0', 'ArcC0r0', '45C5959', '4555959'. The pattern below
-# accepts any digit-letter-soup with the first letter t-ish and 'n' two
-# chars later, plus the recognizable 'corp/c0r0/c050/c059/5959' suffix.
+
+
+# Allow a lost Pos token only on a recognisable zone row. Some HUD fonts
+# produce digit substitutions within names such as Stanton or ArcCorp.
 _RE_OOC_HINT = re.compile(
     r'(?:[t5]\w{1,5}t[ao0]\w*?[n0o]|[ao4][r5]c\w?[cC50]\w*|microt|hurst|crusad|cellin|stanton|tanton)',
     re.IGNORECASE,
@@ -175,6 +173,41 @@ _TESSERACT_CONFIG_BASE = (
 )
 
 
+def resolve_tesseract_path(tesseract_path=None) -> str | None:
+    """Find the executable even when an older profile points to another OS."""
+    try:
+        configured = os.path.expandvars(str(tesseract_path or "").strip().strip('"'))
+        if configured:
+            path = Path(configured).expanduser()
+            if path.is_file():
+                return str(path.resolve())
+            if path.parent == Path("."):
+                command = shutil.which(configured)
+                if command:
+                    return command
+    except (OSError, RuntimeError, ValueError):
+        # A stale user directory or broken link must not prevent auto-detection.
+        logger.debug("Ignoring unusable Tesseract path override")
+
+    candidates = [install_dir() / "tesseract" / "tesseract.exe"]
+    if sys.platform == "win32":
+        for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+            root = os.environ.get(key)
+            if root:
+                candidates.append(Path(root) / "Tesseract-OCR" / "tesseract.exe")
+    else:
+        candidates.extend(Path(folder) / "tesseract" for folder in (
+            "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin",
+        ))
+    for path in candidates:
+        try:
+            if path.is_file():
+                return str(path)
+        except OSError:
+            continue
+    return shutil.which("tesseract")
+
+
 def _build_tesseract_config():
     """Builds the Tesseract config with user_words/patterns if present.
 
@@ -220,8 +253,7 @@ _OCR_CORRECTIONS = {
     'Rcot': 'Root',
     'GGC': 'OOC',
     'Micratech': 'Microtech',
-    # Paddle frequently confuses '0' with 'O' / 'o' on the OOC zone token,
-    # and emits 'Zane:' / 'Zone;' / 'Zose;' for 'Zone:'.
+    # Common confusions in the OOC and Zone prefixes.
     'Ooc ': 'OOC ',
     '00c ': 'OOC ',
     'O0c ': 'OOC ',
@@ -238,23 +270,21 @@ _OCR_CORRECTIONS = {
 def _normalize_ooc_line(line):
     """Normalizes an OOC line before applying _RE_POS.
 
-    Fixes common Tesseract / Paddle artifacts. Empirical evidence comes from
-    `diagnostics/paddle/*/summary.md`. The substitutions are aggressive but
-    scoped — each replacement requires surrounding digits/structure so we
-    don't corrupt normal English text in zone names.
+    Scope corrections to the surrounding digits and separators to avoid
+    corrupting zone names.
     """
     # 1. Missing space before Pos: ('OOC_L2Pos:' → 'OOC_L2 Pos:')
     line = re.sub(r'(?<=[^\s])([Pp]os:)', r' \1', line)
     # 2. Pos:_ → Pos:  (underscore/multiple spaces after the colon)
     line = re.sub(r'(Pos:?)[\s_]+', r'\1 ', line)
-    # 3. Paddle 'Pos' misreads. The HUD font's:
+    # 3. Common 'Pos' misreads in the HUD font:
     #   - 'P' is confused with '9' (similar curve)
     #   - 'o' is confused with 0/a/9/Q
     #   - 's' is confused with 5/S/a/6
     #   - the trailing ':' is dropped or read as i/!/;/,/.
     # Canonicalise to 'Pos:' whenever the token is followed by ':' or any
     # close-enough terminator. The lookbehind only blocks letters (not
-    # digits) — paddle frequently glues 'P05' onto a preceding digit run
+    # digits) — OCR can glue 'P05' onto a preceding digit run
     # like 'A5C5059P05', and `9P05` is still a real Pos token.
     line = re.sub(
         r'(?<![A-Za-z])[Pp9][0oOaA9qQ][sSa56][:\s;,.!iI|]?',
@@ -270,11 +300,7 @@ def _normalize_ooc_line(line):
     # becomes `-103.5972k` and the km rule below can then turn it into 'km'.
     line = re.sub(r'(?<=[\d.])Z(?=[\dk])', '2', line)
     line = re.sub(r'(?<=[-\s])Z(?=\d)', '2', line)
-    # 5. Aggressive 'km' fix-up. After a digit, accept 'k' followed by ANY
-    # single non-whitespace char (Paddle hallucinates m/n/h/d/a/1/l/I/R/K/T
-    # and even punctuation like ©/®/}/{), as long as the surrounding context
-    # still looks like a coordinate boundary (next char is whitespace, sign,
-    # digit, or EOL).
+    # 5. Repair a garbled 'm' in 'km' at a coordinate boundary.
     line = re.sub(
         r'(?<=\d)k[^\s\-\d](?=[\s\-\d]|$)', 'km', line,
     )
@@ -285,7 +311,7 @@ def _normalize_ooc_line(line):
     # Legacy variants (Tesseract) — kept for back-compat.
     line = re.sub(r'(?<=[\d.])[lLiI1]?[kK][mMnNhH](?=[\s_\-\d]|$)', 'km', line)
     line = re.sub(r'km[\s_]+(-?\d)', r'km \1', line)
-    # 6. Comma decimal separator (Paddle French locale): -748,258 → -748.258.
+    # 6. Comma decimal separator: -748,258 → -748.258.
     line = re.sub(r'(?<=\d),(?=\d)', '.', line)
     # 7. J ↔ 7 in coord position (after sign / whitespace).
     line = re.sub(r'(?<=[-\s])J(?=\d)', '7', line)
@@ -293,10 +319,9 @@ def _normalize_ooc_line(line):
     # Pos canon / G→0 step turned an alnum context into a digit one.
     line = re.sub(r'(?<=[\d.])Z(?=[\dk])', '2', line)
     line = re.sub(r'(?<=[-\s])Z(?=\d)', '2', line)
-    # 9. Space inside a coordinate ('-263 .8255' → '-263.8255') — happens
-    # when Paddle's tokenizer splits a number around the decimal point.
+    # 9. Space inside a coordinate ('-263 .8255' → '-263.8255').
     line = re.sub(r'(\d)\s+\.(\d)', r'\1.\2', line)
-    # 9b. Space WHERE THE DECIMAL POINT WAS: paddle sometimes loses the dot
+    # 9b. OCR can replace the decimal point with a space or drop it
     # entirely. We can only safely insert it inside a Pos line where we
     # expect '<1-3 digit integer>.<3-4 digit fraction>km'. Constraint kept
     # tight so we don't merge legitimate space-separated tokens.
@@ -311,100 +336,11 @@ def _normalize_ooc_line(line):
     return line
 
 
-# Loose detector for ANY paddle-mangled Pos token. Matches the same shapes
-# the Pos canonicalisation in `_normalize_ooc_line` rewrites to 'Pos:', plus
-# the same terminator set. Used by the orphan-join to recognise that a line
-# is "a Pos line" before normalisation has had a chance to canonicalise it.
-# Lookbehind only blocks letters (not digits) so glued tokens like 'A5C5059P05'
-# still trigger.
-_RE_POS_LIKE = re.compile(
-    r'(?<![A-Za-z])[Pp9][0oOaA9qQ][sSa56][:\s;,.!iI|\-]',
-    re.IGNORECASE,
-)
-
-
-def _join_orphan_pos_lines(text: str) -> str:
-    """Glues `Pos:` and its values back together when an OCR detector returns
-    them on consecutive lines.
-
-    Triggered for paddle output like:
-        Zone: Ooc Stanton 3 ArcCord Pos:
-        -747.4760km -104.2975km -265.3238k
-    which we want to coalesce into a single line so `_RE_POS` can fire.
-
-    Also handles the more frequent paddle pattern where Pos already has 1 or
-    2 coords on its line and the remaining 1 or 2 land on the next line(s):
-        ... Pos: -748.2809km
-        -103.5753km -263.8265
-    Up to two continuation lines are absorbed (covers the 3-line split seen
-    in `diagnostics/paddle/20260514_215532/frame_008`).
-    """
-    if not text:
-        return text
-    # Cheap heuristic to count "decimal coordinate-looking" tokens on a line.
-    def _coord_count(s: str) -> int:
-        return len(re.findall(r"-?\d+\.\d{1,4}", s))
-
-    lines = text.split('\n')
-    merged: list[str] = []
-    i = 0
-    while i < len(lines):
-        current = lines[i]
-        stripped = current.rstrip()
-        lower = stripped.lower()
-        # Case 1: line ends with the literal 'Pos:' marker (no values yet).
-        if lower.rstrip().endswith('pos:') and i + 1 < len(lines):
-            nxt = lines[i + 1].strip()
-            if nxt and re.search(r'-?\d', nxt):
-                merged.append(stripped + ' ' + nxt)
-                i += 2
-                continue
-        # Case 2: line contains a Pos-like token AND has fewer than 3 decimal
-        # numbers. Pull continuation lines that look like '<digits>.<digits>km
-        # <…>' until we reach 3 coords or run out.
-        #
-        # IMPORTANT: we *skip* this join when the Pos line is a sub-zone /
-        # interior Pos (meter unit, e.g. 'oc_a18_sp_int Pos: -0.67m -33').
-        # Those values are valid but in meters — they MUST NOT be glued with
-        # the next km-scale OOC Pos. Heuristic: if the line contains 'Pos:'
-        # followed by a number+'m' (with no 'km'), treat it as a sub-zone
-        # and leave it alone.
-        is_pos_line = bool(_RE_POS_LIKE.search(stripped))
-        # detect sub-zone Pos (meter unit, no km on the line yet)
-        is_meter_subzone = bool(
-            re.search(r"[Pp][0oOa9q][sSa56][:\s].*\d+\.?\d*\s*m\b", stripped)
-            and "km" not in lower
-        )
-        if is_pos_line and not is_meter_subzone:
-            current_total = _coord_count(stripped)
-            j = i + 1
-            absorbed: list[str] = []
-            while current_total < 3 and j < len(lines) and len(absorbed) < 2:
-                nxt = lines[j].strip()
-                # Continuation must START with a number (possibly signed) so we
-                # don't accidentally swallow the next zone line.
-                if not re.match(r'-?\d', nxt):
-                    break
-                cnt = _coord_count(nxt)
-                if cnt == 0:
-                    break
-                absorbed.append(nxt)
-                current_total += cnt
-                j += 1
-            if absorbed:
-                merged.append(stripped + ' ' + ' '.join(absorbed))
-                i = j
-                continue
-        merged.append(current)
-        i += 1
-    return '\n'.join(merged)
-
-
 def _is_meter_line(line: str) -> bool:
     """True if the line expresses ALL coordinates in meters (no km at all).
 
-    Sub-zone lines (PlayerContainer, HabPos...) use 'm' for every axis —
-    they are rejected: they do not correspond to navigable OOC coordinates.
+    Used together with a runtime entity ID to exclude cockpit positions.
+    A metre-only row can still be valid in a local zone.
 
     Mixed-unit lines (e.g. ``Pos: 5156.60m -280.9130km -42.5880km``) are
     legitimate OOC reads where one axis happens to be close enough to the
@@ -506,7 +442,7 @@ def _consensus_coords(pass_results):
 
     Returns:
         Tuple (consensus_data, consensus_score) if ≥2 passes converge
-        within ±0.1 km, None otherwise. consensus_data is the average of
+        within ±1.0 km, None otherwise. consensus_data is the average of
         the converging passes.
     """
     valid = [
@@ -560,44 +496,20 @@ class OCRProcessor:
     def __init__(
         self,
         tesseract_path=None,
-        engine="tesseract",
         glyph_engine="ncc",
         onnx_model_path="models/spacedrive_ocr.onnx",
         onnx_classes_path="models/spacedrive_ocr.classes.json",
         onnx_confidence_threshold=0.85,
         pipeline_mode="hybrid",
-        paddle_device="cpu",
-        paddle_model_dir="",
-        paddle_lang="en",
-        paddle_min_confidence=0.30,
         tesseract_lang="eng",
         tesseract_tessdata_dir="",
     ):
-        self.paddle_min_confidence = float(paddle_min_confidence)
         # Tesseract language pack: 'eng' (stock) or 'spacedrive' (fine-tuned
         # LSTM produced by tools/train_tesseract.py). `tessdata_dir` lets
         # the runtime load `models/tessdata/spacedrive.traineddata` without
         # touching the system tessdata folder. Empty → use the default.
         self.tesseract_lang = (tesseract_lang or "eng").strip() or "eng"
         self.tesseract_tessdata_dir = (tesseract_tessdata_dir or "").strip()
-        # Rejection counters surfaced via _log_paddle_stats() every N frames.
-        # Helps diagnose why the overlay stays red when paddle is active.
-        self._paddle_stats = {
-            "frames": 0,
-            "accepted": 0,
-            "no_text": 0,
-            "below_conf": 0,
-            "regex_fail": 0,
-            "out_of_range": 0,
-            "consensus_hits": 0,
-        }
-        self._paddle_stats_last_log = 0
-        self.engine = engine.lower()
-        # Track the requested engine and any fallback so the UI can warn the
-        # user when the engine they chose isn't actually running (e.g. Paddle
-        # selected but its sidecar venv isn't installed).
-        self.requested_engine = self.engine
-        self.fallback_reason = None
         self.pipeline_mode = (pipeline_mode or "hybrid").lower()
         if self.pipeline_mode not in ("hybrid", "full_text"):
             logger.warning(
@@ -605,29 +517,7 @@ class OCRProcessor:
             )
             self.pipeline_mode = "hybrid"
         self.tesseract_config = _build_tesseract_config()
-        # Lazily created when the `paddle` engine is selected.
-        self._paddle_adapter = None
-
-        if self.engine == "tesseract":
-            self._init_tesseract(tesseract_path)
-        elif self.engine == "paddle":
-            try:
-                self._init_paddle(paddle_device, paddle_model_dir, paddle_lang)
-            except Exception as exc:
-                logger.error(
-                    "PaddleOCR init failed (%s) — falling back to Tesseract", exc
-                )
-                self.engine = "tesseract"
-                self.fallback_reason = (
-                    "Paddle engine unavailable - running on Tesseract. "
-                    "Install Paddle via Options > Manage engines."
-                )
-                self._init_tesseract(tesseract_path)
-        else:
-            logger.warning(f"Unknown OCR engine '{engine}', falling back to Tesseract")
-            self.engine = "tesseract"
-            self.fallback_reason = f"Unknown OCR engine '{engine}' - running on Tesseract."
-            self._init_tesseract(tesseract_path)
+        self._init_tesseract(tesseract_path)
 
         self._pool = ThreadPoolExecutor(max_workers=3)
 
@@ -685,58 +575,14 @@ class OCRProcessor:
         return classify_batch
 
     def _init_tesseract(self, tesseract_path=None):
-        if not tesseract_path:
-            base_path = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
-            possible_paths = []
-
-            if getattr(sys, 'frozen', False):
-                possible_paths.append(os.path.join(os.path.dirname(sys.executable), "tesseract", "tesseract.exe"))
-            else:
-                possible_paths.append(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tesseract", "tesseract.exe"))
-
-            if sys.platform == "win32":
-                possible_paths.append(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
-                possible_paths.append(r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe")
-                user_local = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Tesseract-OCR', 'tesseract.exe')
-                possible_paths.append(user_local)
-            else:
-                possible_paths.append("/opt/homebrew/bin/tesseract")
-                possible_paths.append("/usr/local/bin/tesseract")
-                possible_paths.append("/usr/bin/tesseract")
-
-            found = False
-            for path in possible_paths:
-                logger.debug(f"Searching for Tesseract at: {path}")
-                if os.path.exists(path):
-                    pytesseract.pytesseract.tesseract_cmd = path
-                    logger.info(f"Tesseract found: {path}")
-                    found = True
-                    break
-
-            if not found:
-                logger.error("ERROR: Tesseract-OCR not found in standard locations!")
-                logger.error("Paths tried: " + ", ".join(possible_paths))
-        else:
-            pytesseract.pytesseract.tesseract_cmd = tesseract_path
-
-        logger.info("Tesseract OCR initialized")
-
-    def _init_paddle(self, device: str, model_dir: str, lang: str):
-        """Lazily creates the PaddleOCR adapter."""
-        from paddle_adapter import PaddleAdapter
-        self._paddle_adapter = PaddleAdapter(
-            device=device,
-            model_dir=model_dir if model_dir else None,
-            lang=lang,
-        )
-        logger.info(
-            "OCR engine: paddle (device=%s, model_dir=%s, lang=%s)",
-            device, model_dir or "<pretrained>", lang,
-        )
+        path = resolve_tesseract_path(tesseract_path)
+        if not path:
+            logger.error("Tesseract not found. Install Tesseract OCR or set [OCR] tesseract_path.")
+            raise pytesseract.TesseractNotFoundError()
+        pytesseract.pytesseract.tesseract_cmd = path
+        logger.info("Tesseract found: %s", path)
 
     def _ocr_image_to_text(self, img):
-        if self.engine == "paddle" and self._paddle_adapter is not None:
-            return self._paddle_adapter.recognize(img)
         return pytesseract.image_to_string(
             img,
             lang=self._resolve_tesseract_lang(),
@@ -948,10 +794,7 @@ class OCRProcessor:
         return cv2.resize(mask, None, fx=scale, fy=scale)
 
     def extract_data(self, images):
-        logger.debug(
-            f"OCR extraction from {len(images)} passes "
-            f"(engine={self.engine}, mode={self.pipeline_mode})"
-        )
+        logger.debug("OCR extraction from %d passes (mode=%s)", len(images), self.pipeline_mode)
 
         images = self._navigation_row_images(images)
         if images is None:
@@ -965,22 +808,12 @@ class OCRProcessor:
         self._enhanced_image = images.pop('enhanced', None)
         raw_image = images.pop('raw', None)
         tesseract_images = {k: v for k, v in images.items() if k in ('otsu', 'adaptive')}
-        if self.engine == "tesseract":
-            white = self._white_text_pass(raw_image, images.get("otsu"))
-            if white is not None:
-                tesseract_images = {"white": white, **tesseract_images}
+        white = self._white_text_pass(raw_image, images.get("otsu"))
+        if white is not None:
+            tesseract_images = {"white": white, **tesseract_images}
 
-        # full_text mode: skip NCC/ONNX entirely and run the configured text
-        # engine on whichever image source it prefers. Paddle gets the raw BGR
-        # crop (it has its own detection); Tesseract keeps the binary passes +
-        # multi-pass consensus.
+        # In full-text mode use Tesseract on the selected row without a glyph vote.
         if self.pipeline_mode == "full_text":
-            if self.engine == "paddle":
-                source = raw_image if raw_image is not None else self._enhanced_image
-                if source is None:
-                    logger.warning("full_text/%s: no image source available", self.engine)
-                    return self._empty_data()
-                return self._extract_full_text_paddle(source, self._enhanced_image)
             self._frame_ncc_coords = None
             return self._parse_images_parallel(tesseract_images)
 
@@ -1014,17 +847,7 @@ class OCRProcessor:
                     return ncc_full
                 logger.debug("[ncc-first] NCC coords cached, Tesseract still needed for zone/metadata")
 
-        if self.engine == "paddle":
-            # Hybrid fallback for paddle: single pass on the raw BGR crop
-            # (paddle has its own detection — no need for binary thresholding
-            # nor multi-pass consensus).
-            source = raw_image if raw_image is not None else self._enhanced_image
-            if source is not None:
-                result = self._extract_full_text_paddle(source, self._enhanced_image)
-            else:
-                result = self._empty_data()
-        else:
-            result = self._parse_images_parallel(tesseract_images)
+        result = self._parse_images_parallel(tesseract_images)
         self._last_frame_hash = frame_hash
         self._last_result = result
         return result
@@ -1036,201 +859,6 @@ class OCRProcessor:
             "x": None, "y": None, "z": None,
             "ooc": None,
         }
-
-    def _extract_full_text_paddle(self, image, enhanced_image=None):
-        """Runs PaddleOCR (one or two passes) and applies HUD parsing.
-
-        For the `paddle` engine, a second pass on the CLAHE-enhanced grayscale
-        crop is run when available and the two passes are fed to the same
-        `_consensus_coords` voting used by Tesseract. This compensates for
-        Paddle's lack of native multi-pass: a single misrecognition (clipped
-        `km`, mangled `Pos:`, etc.) would otherwise drop the frame.
-
-        Per-line confidences are exposed by `recognize_detailed()`. Lines
-        below `self.paddle_min_confidence` are dropped before regex parsing.
-        Rejection counters feed `_log_paddle_stats()` for diagnostics.
-        """
-        if self._paddle_adapter is None:
-            logger.error("Paddle adapter not initialized")
-            return self._empty_data()
-
-        self._paddle_stats["frames"] += 1
-        tag = self.engine  # 'paddle'
-
-        # Single-pass only. The 2nd pass on the CLAHE-enhanced grayscale was
-        # tried but never converged with the raw pass (consensus_hits=0 over
-        # 300 frames in gameplay measurements): CLAHE introduces artifacts
-        # that make the detector hallucinate different regions and the rec
-        # texts disagree by more than _CONSENSUS_TOL_KM. Skipping it halves
-        # the per-frame latency without losing accuracy.
-        passes: list[tuple[str, "np.ndarray"]] = [("raw", image)]
-
-        pass_results = []  # list of (pass_name, score, data) for consensus
-        for pass_name, img in passes:
-            score, data = self._paddle_single_pass(img, f"{tag}/{pass_name}")
-            pass_results.append((pass_name, score, data))
-
-        # Consensus across passes (≥2 within ±0.1 km → average). Reuses the
-        # exact same function Tesseract uses, so the gameplay semantics stay
-        # uniform across engines.
-        if len(pass_results) >= 2:
-            consensus = _consensus_coords(pass_results)
-            if consensus is not None:
-                consensus_data, _ = consensus
-                self._paddle_stats["consensus_hits"] += 1
-                self._paddle_stats["accepted"] += 1
-                logger.info(
-                    "[%s] Multi-pass consensus: X=%.4f Y=%.4f Z=%.4f",
-                    tag,
-                    consensus_data["x"], consensus_data["y"], consensus_data["z"],
-                )
-                self._log_paddle_stats()
-                return consensus_data
-
-        # No consensus → take the pass that actually yielded coordinates,
-        # preferring the higher score. If none did, return empty.
-        valid = [
-            (name, score, data) for name, score, data in pass_results
-            if data.get("x") is not None
-        ]
-        if valid:
-            best = max(valid, key=lambda t: t[1])
-            self._paddle_stats["accepted"] += 1
-            self._log_paddle_stats()
-            return best[2]
-
-        # All passes failed — merge any zone/metadata partial info so the UI
-        # at least keeps the location label even when coords were lost.
-        merged = self._empty_data()
-        for _, _, data in pass_results:
-            if data.get("location") and data["location"] != "Unknown":
-                merged["location"] = data["location"]
-        self._log_paddle_stats()
-        return merged
-
-    def _paddle_single_pass(self, image, tag):
-        """One Paddle inference + line parsing. Returns (score, data).
-
-        `score` is the mean per-line confidence (0..1) across the lines that
-        contributed to the parse — fed to `_consensus_coords` to break ties
-        when multiple passes vote.
-        """
-        if self._paddle_adapter is None:
-            return 0.0, self._empty_data()
-
-        import time as _time
-        t0 = _time.perf_counter()
-        # Prefer recognize_detailed() (confidences exposed). Fall back to
-        # recognize() if the adapter does not implement it.
-        if hasattr(self._paddle_adapter, "recognize_detailed"):
-            detailed = self._paddle_adapter.recognize_detailed(image)
-            texts = detailed.get("texts", []) or []
-            scores = detailed.get("scores", []) or []
-        else:
-            raw_text = self._paddle_adapter.recognize(image)
-            texts = [t for t in (raw_text or "").split("\n") if t]
-            scores = [1.0] * len(texts)  # unknown — treat as fully confident
-        dt_ms = (_time.perf_counter() - t0) * 1000.0
-        logger.debug("[%s] inference: %.0f ms, %d region(s)", tag, dt_ms, len(texts))
-
-        if not texts:
-            self._paddle_stats["no_text"] += 1
-            return 0.0, self._empty_data()
-
-        # Drop low-confidence regions before parsing. Keeps the line count
-        # but reduces the noise the regex / normalizer have to fight.
-        threshold = self.paddle_min_confidence
-        filtered_texts: list[str] = []
-        filtered_scores: list[float] = []
-        dropped_below = 0
-        for text, score in zip(texts, scores + [0.0] * max(0, len(texts) - len(scores))):
-            if score < threshold:
-                dropped_below += 1
-                logger.debug(
-                    "[%s] drop low-conf region (%.2f<%.2f): %r",
-                    tag, score, threshold, text,
-                )
-                continue
-            filtered_texts.append(text)
-            filtered_scores.append(score)
-        if dropped_below:
-            self._paddle_stats["below_conf"] += dropped_below
-
-        if not filtered_texts:
-            return 0.0, self._empty_data()
-
-        ocr_text = "\n".join(filtered_texts)
-        logger.debug("[%s] raw OCR text: %r", tag, ocr_text)
-        ocr_text = self._correct_ocr_errors(ocr_text)
-        # Paddle's detector frequently splits a HUD row across two boxes when
-        # the trailing 'Pos:' is far from the leading 'Zone:' on the same
-        # screen line. Re-attach a line that ends with 'Pos:' (no values)
-        # to the next line, which holds the X/Y/Z values.
-        ocr_text = _join_orphan_pos_lines(ocr_text)
-        lines = [line.strip() for line in ocr_text.split("\n") if line.strip()]
-
-        data = self._empty_data()
-        coords_found = False
-        for line in lines:
-            if "Zone:" in line and "SolarSystem" in line:
-                zone_match = _RE_ZONE.search(line)
-                if zone_match:
-                    system_id = zone_match.group(1).strip()
-                    matched_name = None
-                    for known_id, name in self.SYSTEM_ID_MAP.items():
-                        if known_id in system_id or system_id in known_id:
-                            matched_name = name
-                            break
-                    data["location"] = matched_name if matched_name else "Unknown"
-            elif "Pos:" in line or "pos:" in line.lower():
-                # The physical navigation row was selected before recognition;
-                # it may use meters on every axis near its origin.
-                if _RE_POS_SYSTEM_FRAME.search(line):
-                    continue
-                zone_match = _RE_ZONE_NAME.match(line)
-                zone_name = zone_match.group(1).strip() if zone_match else ""
-                if _is_instance_position(zone_name, line):
-                    continue
-                normalized = _normalize_ooc_line(line)
-                coords = self._extract_coords_from_line(normalized, tag)
-                if coords is None:
-                    self._paddle_stats["regex_fail"] += 1
-                    continue
-                x, y, z = coords
-                if not _coords_in_range(x, y, z):
-                    self._paddle_stats["out_of_range"] += 1
-                    continue
-                data["x"], data["y"], data["z"] = x, y, z
-                data["ooc"] = zone_name or "Unknown"
-                coords_found = True
-                logger.info(
-                    "[%s] Position extracted: zone=%r X=%s Y=%s Z=%s",
-                    tag, zone_name, x, y, z,
-                )
-
-        mean_score = (
-            sum(filtered_scores) / len(filtered_scores) if filtered_scores else 0.0
-        )
-        # Reward passes that actually produced coordinates so consensus
-        # voting picks a coord-bearing pass over a coord-less one on a tie.
-        score = mean_score + (0.1 if coords_found else 0.0)
-        return score, data
-
-    def _log_paddle_stats(self):
-        """Logs cumulative Paddle accept/reject counters every 50 frames."""
-        if self._paddle_stats["frames"] - self._paddle_stats_last_log < 50:
-            return
-        self._paddle_stats_last_log = self._paddle_stats["frames"]
-        s = self._paddle_stats
-        denom = max(1, s["frames"])
-        accept_pct = 100.0 * s["accepted"] / denom
-        logger.info(
-            "[paddle-stats] frames=%d accepted=%d (%.1f%%) "
-            "consensus=%d no_text=%d below_conf=%d regex_fail=%d out_of_range=%d",
-            s["frames"], s["accepted"], accept_pct,
-            s["consensus_hits"], s["no_text"], s["below_conf"],
-            s["regex_fail"], s["out_of_range"],
-        )
 
     def _try_ncc_full_extraction(self, binary_image, enhanced_image):
         """One-shot NCC pass per frame. Segments on binary, classifies on enhanced.
@@ -1467,9 +1095,7 @@ class OCRProcessor:
                 return coords
             logger.error(f"[{pass_name}] Coordinate conversion failed for match")
             return None
-        # Fallback: relaxed third-coord (2-4 decimals) for paddle truncation
-        # cases like `... -103.5786km -263.82` where the right edge of the
-        # detection box clipped the trailing decimals.
+        # Allow a clipped final coordinate at the right edge of the HUD.
         relaxed = _RE_POS_RELAXED_LAST.search(normalized_line)
         if relaxed:
             coords = _pos_match_to_coords(relaxed)
@@ -1479,11 +1105,7 @@ class OCRProcessor:
                     f"X={coords[0]} Y={coords[1]} Z={coords[2]}"
                 )
                 return coords
-        # Last resort: paddle sometimes loses the 'Pos:' keyword entirely
-        # (e.g. reads it as '905' or simply drops it). If the line still
-        # looks like an OOC line (zone-name hint) AND we can match three
-        # consecutive '<num>km' blocks, accept that as the position. Gated
-        # on the OOC hint so random number triples elsewhere can't poison it.
+        # Require a recognisable zone name before trying a triple without a Pos prefix.
         if _RE_OOC_HINT.search(normalized_line):
             head = _RE_POS_HEADLESS.search(normalized_line)
             if head:
@@ -1502,10 +1124,6 @@ class OCRProcessor:
                 f"X={recovered[0]} Y={recovered[1]} Z={recovered[2]}"
             )
             return recovered
-        # Lowered to debug: paddle frequently returns partial coord sets
-        # (1 or 2 of 3 numbers detected) which legitimately fail the strict
-        # regex. Logging every miss at WARNING level floods the log under
-        # full_text/paddle mode.
         logger.debug(f"[{pass_name}] Pos regex not matched: {normalized_line[:120]!r}")
         return None
 

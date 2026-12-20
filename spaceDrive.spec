@@ -5,10 +5,6 @@
 # Output: one-folder bundle in dist/spaceDrive/ — `dist/spaceDrive/spaceDrive.exe`
 # plus its runtime files. Inno Setup packs that folder into the user-facing
 # installer (see installer/spaceDrive.iss).
-#
-# The Paddle sidecar (.venv-paddle/) is NOT bundled here — it lives under
-# %LOCALAPPDATA%\SpaceDrive\ and is provisioned post-install by the Engine
-# Manager via scripts/install_paddle.ps1.
 
 block_cipher = None
 
@@ -34,9 +30,7 @@ a = Analysis(
         ('VERSION', '.'),
         # Project license shown in About + by the installer
         ('LICENSE.txt', '.'),
-        # Sidecar provisioners + worker (Engine Manager calls these post-install)
-        ('scripts\\paddle_worker.py', 'scripts'),
-        ('scripts\\install_paddle.ps1', 'scripts'),
+        # Native delta update helper
         ('scripts\\apply_update.ps1', 'scripts'),
     ],
     hiddenimports=[
@@ -74,9 +68,6 @@ a = Analysis(
         'velocity_tracker',
         'config_manager',
         'hotkey_listener',
-        'engine_installer',
-        'paddle_adapter',
-        'paddle_service',
         'sc_ocr',
         'sc_ocr.preprocess',
         'sc_ocr.segment',
@@ -88,10 +79,11 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        # Big optional deps explicitly NOT bundled — they live in their own
-        # sidecar venvs provisioned post-install.
+        # Keep training and retired OCR packages out of the bundle even
+        # when they are present in the developer's Python environment.
         'paddle',
         'paddleocr',
+        'paddlex',
         'torch',
         'torchvision',
     ],

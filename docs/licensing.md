@@ -30,8 +30,6 @@ If the freemium model only distributes the **free tier as open-source under GPL-
 | **`PyQt6`** | **GPL-3 or Commercial** | ⚠ Depends on distribution | **❌ NO without commercial license** | The blocker. See below. |
 | `pynput` | LGPL-3 | ✅ | ✅ (dynamic link) | LGPL only requires that users can replace the lib — pip wheels satisfy this trivially. |
 | `onnxruntime` | MIT | ✅ | ✅ | |
-| `paddleocr` (optional) | Apache 2.0 | ✅ | ✅ | |
-| `paddlepaddle` (optional) | Apache 2.0 | ✅ | ✅ | |
 | `pyinstaller` (build only) | GPL-2 with bootloader exception | ✅ | ✅ | The exception specifically allows shipping non-GPL apps wrapped by PyInstaller. Confirmed pattern, no issue. |
 
 ### Trained-model assets
@@ -39,8 +37,7 @@ If the freemium model only distributes the **free tier as open-source under GPL-
 | Asset | Base license | Fine-tuned redistributable? |
 |---|---|---|
 | `eng.traineddata` ("best", base for Tesseract fine-tune) | Apache 2.0 | ✅ Yes, with attribution. |
-| `PP-OCRv4_rec` (base for Paddle fine-tune) | Apache 2.0 | ✅ Yes, with attribution. |
-| Our fine-tuned `spacedrive.traineddata` / `spacedrive_paddle_rec/` | Derived work — same Apache 2.0 | ✅ Ship out-of-the-box, add NOTICE entry. |
+| Our fine-tuned `spacedrive.traineddata` | Derived work — same Apache 2.0 | ✅ Add a NOTICE entry if distributed. |
 | `models/spacedrive_ocr.onnx` (TinyGlyphCNN, trained from scratch on our own data) | Our copyright, any license we choose | ✅ |
 
 ---
@@ -100,7 +97,7 @@ Given the chosen model is freemium / SaaS, the **lowest-cost legally-clean shape
 |---|---|---|
 | P0 | Add a `LICENSE` file declaring the project's chosen license (GPL-3 if keeping PyQt6, MIT/Apache if migrating to PySide6). | 5 min |
 | P0 | Add a `NOTICE` or `THIRD_PARTY_LICENSES.md` listing every dependency + its license + attribution. | 30 min |
-| P1 | Add NOTICE entries for the bundled trained models (`eng.traineddata` derivative, `PP-OCRv4_rec` derivative). | 10 min |
+| P1 | Add a NOTICE entry if shipping a derivative of `eng.traineddata`. | 10 min |
 | P1 | Decide GPL-3 vs PySide6+permissive. If staying GPL-3, publish the source repo publicly before shipping binaries. | decision |
 | P2 | If/when paid offline premium is on the roadmap, plan PySide6 migration. Mechanical, ~half a day. | 2-4 h |
 | P3 | If SaaS backend handles user data, plan the standard GDPR / data-retention paperwork — out of scope for this doc. | — |

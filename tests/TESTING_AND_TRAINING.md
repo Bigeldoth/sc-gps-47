@@ -11,14 +11,13 @@ covered.
 | Verify a code change didn't regress core logic | `pytest tests/` |
 | Diagnose a "red overlay / bad coordinate" gameplay issue | Run app + read `logs/spacedrive.log` — see §3 |
 | Improve glyph-level recognition (digits, letters) | Retrain TinyGlyphCNN — see §4 |
-| Improve full-line OCR (faster engine, full HUD reads) | Fine-tune PaddleOCR rec — see §5 |
-| A/B-test two OCR engines on the same scene | `tools/paddle_diagnose.py` or record + replay (see §6) |
+| Improve text recognition on coordinate rows | Fine-tune Tesseract LSTM — see §5 |
+| Compare hybrid and full-text OCR on the same scene | Replay a static screenshot — see §6 |
 
 Always activate the venv first: `.venv\Scripts\Activate.ps1` (Windows) or
 `source .venv/bin/activate` (POSIX). The main app runs on Python 3.10–3.14.
-**PaddleOCR runs in its own sidecar venv `.venv-paddle/` (Python 3.12)** —
-provisioned by `scripts/install_paddle.ps1` or the *Manage engines…* dialog.
-You never `pip install paddleocr` in the main venv.
+Install `requirements.txt` for runtime dependencies. Add `requirements-dev.txt`
+for ONNX training and export.
 
 ---
 
@@ -68,15 +67,14 @@ The primary "is this fix working" loop is run-the-app + read-the-log.
 
 ### Log location
 
-`logs/spacedrive.log` (under the user data dir; repo root in dev). Level
-controlled by `config.ini → [Logging] level = DEBUG`. The default is `DEBUG`
-while developing.
+Use `logs/spacedrive.log` under the user data directory (repository root
+in development). Set `[Logging] level = DEBUG` in `config.ini` for detailed
+output. The default is `INFO`.
 
 ### Things to grep for
 
 | Pattern | Meaning |
 |---|---|
-| `[paddle-stats] frames=N accepted=…` | Cumulative Paddle accept/reject counters, emitted every 50 frames. Surfaces `no_text / below_conf / regex_fail / out_of_range / consensus_hits`. |
 | `Multi-pass consensus: X=… Y=… Z=…` | Two or more sources (OTSU Tesseract + ADAPTIVE Tesseract + ONNX vote) converged within `_CONSENSUS_TOL_KM` and were averaged. The healthy state. |
 | `ONNX sanity gate:` | Tesseract's best pass disagreed by >50 km with ONNX → ONNX preferred. Indicates Tesseract is hallucinating. |
 | `OCR rejection: sign-flip on X` | A `-X.XXX → +X.XXX` mirror-flip was caught and rejected (F2 gate). |
@@ -91,7 +89,6 @@ while developing.
 grep -c "Position extracted" logs/spacedrive.log    # total per-pass reads
 grep -c "Multi-pass consensus" logs/spacedrive.log  # consensus hits
 grep -c "OCR rejection" logs/spacedrive.log         # rejected by velocity/sign gates
-grep "paddle-stats" logs/spacedrive.log | tail -1   # final accumulated counters
 ```
 
 Healthy session targets: consensus hits > 50 % of acceptances, rejections
@@ -143,10 +140,10 @@ ONNXRuntime sanity check vs the PyTorch checkpoint at the end.
 
 ---
 
-## 4b. Full-line training: Tesseract LSTM fine-tune
+## 5. Tesseract LSTM training on coordinate rows
 
-Parallel pipeline to §5 but produces a ``.traineddata`` that the Tesseract
-text engine can consume directly (no PaddleOCR install required at runtime).
+The training tool generates a `.traineddata` file that Tesseract can use
+in both hybrid and full-text modes.
 
 ### One-shot orchestrator
 
@@ -160,22 +157,29 @@ Steps the orchestrator runs:
 
 1. Locate ``tesseract.exe`` / ``lstmtraining.exe`` / ``combine_tessdata.exe``
    on PATH or under ``C:\Program Files\Tesseract-OCR\``.
-2. Build a Paddle-format dataset (reuses ``scripts/prepare_paddle_dataset.py``).
-3. Convert it to Tesseract pair layout (``scripts/paddle_to_tesseract_dataset.py``).
-4. Auto-download ``eng.traineddata`` from ``tessdata_best`` if the system one
+2. Run `scripts/build_tesseract_ncc_dataset.py` directly on the video. ONNX
+   classifies the glyphs. Tesseract character boxes recover the navigation
+   row when that pass fails. The script writes paired `.png` and `.gt.txt`
+   files and records the training and evaluation splits. Use `--videos-dir C:\path\to\clips` in place
+   of `--video` to process a directory of MP4 files.
+3. Auto-download ``eng.traineddata`` from ``tessdata_best`` if the system one
    is the integer-quantised ``fast`` build (``lstmtraining`` rejects fast models).
-5. For each pair, generate a ``.box`` file (naive even-spacing — CTC alignment
+4. For each pair, generate a ``.box`` file (naive even-spacing — CTC alignment
    refines it) and run ``tesseract <img> <stem> --psm 13 lstm.train`` to
    produce ``<stem>.lstmf``.
-6. Run ``lstmtraining --continue_from eng.lstm …`` with the configured
+5. Run ``lstmtraining --continue_from eng.lstm …`` with the configured
    iteration budget, then ``lstmtraining --stop_training`` to package the
    final ``models/tessdata/spacedrive.traineddata``.
 
-### Manual two-step (re-use existing dataset)
+### Review labels before training
+
+Run the dataset builder alone to review image and transcript pairs. Keep
+`train.stems.txt` and `eval.stems.txt` alongside them. If you already have
+these files, run only the training command with `--skip-prepare`.
 
 ```powershell
-.venv\Scripts\python.exe scripts\paddle_to_tesseract_dataset.py `
-    --paddle-dir dataset\paddle_rec --output dataset\tesseract
+.venv\Scripts\python.exe scripts\build_tesseract_ncc_dataset.py `
+    --video C:\path\to\gameplay.mp4 --output dataset\tesseract
 
 .venv\Scripts\python.exe tools\train_tesseract.py --skip-prepare `
     --tess-dir dataset\tesseract --max-iterations 4000
@@ -186,7 +190,6 @@ Steps the orchestrator runs:
 ```ini
 # config.ini
 [OCR]
-text_engine = tesseract
 tesseract_lang = spacedrive
 tesseract_tessdata_dir = models/tessdata
 ```
@@ -205,14 +208,9 @@ the model is built.
   ``\r`` as part of the path → "Deserialize header failed" on every
   sample. The orchestrator writes listfiles with explicit LF endings;
   do the same if you handcraft them.
-- **`Compute CTC targets failed`**: the ground truth has more characters
-  than ``image_width / 15`` can fit in the LSTM's downsampled domain.
-  The converter drops samples below that ratio automatically. If you
-  see this error anyway, your dataset has wildly over-labelled rows.
-- **Auto-labelled Paddle dataset is noisy**: the first end-to-end run
-  on ``record2.mp4`` produced 60 usable train pairs after CTC filtering
-  but most labels were paddle hallucinations — BCER stayed at 97 %.
-  Hand-labelling a few hundred rows beats a thousand auto-labelled ones.
+- If `Compute CTC targets failed` appears, check that each transcript fits
+  the visible row. Correct misread digits, decimal points and signs in
+  `.gt.txt` files before training.
 - **Tesseract configs**: ``lstm.train`` is a config keyword resolved via
   ``<tessdata-dir>/configs/lstm.train``. The orchestrator mirrors the
   system ``configs/`` directory into the work dir.
@@ -236,132 +234,14 @@ and bad we silently regress Tesseract for every user.
 
 ---
 
-## 5. Full-line training: PaddleOCR rec fine-tune
+## 6. Compare OCR modes on the same screenshot
 
-Used when `config.ini → [OCR] text_engine = paddle`. The rec model reads an
-entire row at once (Pos coordinates, Zone name, CamDir).
-
-### One-shot orchestrator
-
-```powershell
-.venv\Scripts\python.exe tools\train_paddle.py --video C:\path\to\gameplay.mp4 --max-frames 1000 --epochs 20
-```
-
-The orchestrator:
-
-1. `pip install paddlepaddle paddleocr` if missing.
-2. Calls `scripts/prepare_paddle_dataset.py` to extract rows + auto-label.
-3. Writes a PP-OCRv4 rec YAML config and launches `paddleocr.tools.train`.
-4. Output: `models/paddle/rec_finetuned/inference/`.
-
-### Manual two-step (preferred when iterating on label quality)
-
-```powershell
-# Step 1 — build the labeled dataset. Override default labeler to Paddle
-#   (better than Tesseract on the SC font in our experience).
-.venv\Scripts\python.exe scripts\prepare_paddle_dataset.py `
-    --video C:\path\to\gameplay.mp4 --output dataset\paddle_rec `
-    --max-frames 1000 --label-engine paddle
-
-# Step 2 — train, skipping the prepare phase.
-.venv\Scripts\python.exe tools\train_paddle.py `
-    --video C:\path\to\gameplay.mp4 --dataset-dir dataset\paddle_rec `
-    --skip-prepare --epochs 20
-```
-
-Dataset layout produced:
-
-```
-dataset/paddle_rec/
-    images/frame_<idx:06d>_row<k>.png
-    train.txt          # 90 % of pairs, `<relpath>\t<transcript>`
-    val.txt            # 10 %
-    labels.txt         # union of characters across transcripts
-```
-
-### Wiring the fine-tuned model
-
-After training:
-
-```ini
-# config.ini
-[OCR]
-text_engine = paddle
-paddle_model_dir = models/paddle/rec_finetuned/inference
-paddle_min_confidence = 0.50    # drop per-region reads below this score
-```
-
-The Options dialog also exposes these fields (Options → OCR → Paddle device /
-model fields). Restart of the OCR worker is automatic on save.
-
-### Next iteration of the Paddle fine-tune (TODO for a dedicated session)
-
-The first fine-tune attempt (`models/paddle/rec_finetuned/` from `record2.mp4`,
-153 train / 16 val) suffered **catastrophic forgetting** — the model
-collapsed to outputting `'0'` and spaces, accept rate dropped to 0 %. The
-dataset was too small and too uniform (single clip, single zone, single
-lighting condition) for a full SVTR_LCNet fine-tune.
-
-For the next attempt:
-
-- **Diversify the dataset**: capture 3-5 gameplay clips covering different
-  zones (Stanton: ArcCorp, Hurston, MicroTech, Crusader), different lighting
-  (day, night, atmosphere transit), and a mix of stationary vs in-motion
-  positions. Target ≥1500 train / ≥150 val pairs.
-- **Reduce learning rate to 1e-5** (10× lower than the default) and **freeze
-  the backbone** for the first half of epochs — only the head/CTC layers
-  adapt. Avoids wrecking the well-trained character priors.
-- **Sanity-eval against pretrained**: before/after CER and accept rate on a
-  held-out clip. If post-training is worse than pretrained, drop the fine-tune
-  and keep using the official PP-OCRv4 weights.
-- Document the run in `models/paddle/rec_finetuned/training_notes.md` so the
-  next dataset/version is reproducible.
-
-Until then the runtime defaults to the pretrained PP-OCRv4 rec; the custom
-`paddle_model_dir` line in `config.ini` is left commented as a reminder.
-
-### Known pitfalls
-
-- **PaddleOCR's sidecar venv (`.venv-paddle/`) requires Python 3.12** because
-  Paddle wheels only target CPython 3.8–3.12 on Windows. The main app venv
-  can be any supported Python (3.10–3.14) — it talks to the sidecar via
-  JSON IPC (see `src/paddle_service.py` / `scripts/paddle_worker.py`).
-- **PaddleX 3.x training plumbing is fragile**. Required one-time setup:
-  1. `mkdir -p .venv\Lib\site-packages\paddlex\repo_manager\repos` (the
-     installer fails if this parent is missing).
-  2. `python -m paddlex --install PaddleOCR -y` (clones PaddleOCR repo for
-     module configs and pulls `paddlenlp`).
-  3. Copy `repos\PaddleOCR\configs\rec\PP-OCRv4\en_PP-OCRv4_mobile_rec.yml`
-     to `paddlex\repo_apis\PaddleOCR_api\configs\en_PP-OCRv4_mobile_rec.yaml`
-     (note the `.yml`→`.yaml` rename). The installer doesn't do this
-     automatically and `build_trainer()` hard-codes the `.yaml` path.
-  4. Training itself goes via the Python API
-     (`build_trainer(parse_config(yml))`) — the PaddleX CLI accepts only
-     pipelines, not `-c module_config.yaml`. `tools/train_paddle.py` does
-     this correctly; don't try `python -m paddlex -c …` directly.
-- **Tesseract not on PATH**: `prepare_paddle_dataset.py` with
-  `--label-engine tesseract` will crash unless the Tesseract binary is on
-  PATH or in `C:\Program Files\Tesseract-OCR\`. The script falls back to
-  the same standard locations as `src/ocr.py`.
-- **Grayscale crops**: `prepare_paddle_dataset.py` slices crops from the
-  CLAHE-enhanced channel (1-channel grayscale). Paddle needs BGR — the
-  script converts before calling. Don't bypass this when extending.
-
----
-
-## 6. Engine comparison / replay
-
-### In-app Paddle diagnostic
-
-Options → OCR → "Run PaddleOCR diagnostic". Captures N live HUD strips,
-runs Paddle on each, saves results + bounding-box overlays in
-`diagnostics/paddle/<timestamp>/`. The summary HTML is a human-readable A/B
-between detection passes.
-
-### `tools/paddle_diagnose.py`
-
-CLI counterpart. Useful to batch-compare a fine-tuned model against the
-pretrained one on a folder of saved HUD crops.
+Set `[Debug] test_screenshot` in `config.ini` to the path of a saved
+HUD screenshot and restart the app. Test `[OCR] pipeline_mode = hybrid`
+with `glyph_engine = onnx` and `glyph_engine = ncc`. Repeat with
+`pipeline_mode = full_text` for Tesseract alone. Compare each result with
+the expected zone and coordinates. Clear `test_screenshot` and restart
+before reading the live HUD again.
 
 ### Video replay (not yet automated)
 
@@ -380,12 +260,11 @@ window), see the open task to add a `--video` flag to `src/capture.py`.
 
 | Symptom | First grep / check |
 |---|---|
-| Overlay stays red | `[paddle-stats]` cumulative line + count of `OCR rejection` |
+| Overlay stays red | Check that the selected monitor shows `r_DisplayInfo 2` and look for `Position extracted` and `OCR rejection` in the log. |
 | Coordinates jump 1500 km | `OCR rejection: sign-flip` count (F2 should catch nearly all) |
 | Coordinates jump ~60 km | `OCR rejection: implausible Y-axis` (0↔6 confusion) |
 | Position oscillates by ~200 m | Expected — median smoothing absorbs ±1 LSB noise on the 4th decimal |
 | Multi-pass consensus rate < 30 % | OTSU/ADAPTIVE disagree too much. Bump `_CONSENSUS_TOL_KM` or check binarisation thresholds |
-| Paddle says nothing on every frame | `[paddle] inference: … ms, 0 region(s)` — detection net fails. Try a larger upscale factor in `capture.UPSCALE_FACTOR` or feed BGR vs grayscale |
 
 ---
 
@@ -396,9 +275,8 @@ tests/                          ← unit tests + this doc + sample fixtures
 tools/dataset_builder.py        ← real glyph harvesting
 tools/dataset_synthetic.py      ← TTF-based synthetic glyphs
 tools/train_model.py            ← TinyGlyphCNN training + ONNX export
-tools/train_paddle.py           ← Paddle rec end-to-end orchestrator
-tools/paddle_diagnose.py        ← CLI Paddle diagnostic
-scripts/prepare_paddle_dataset.py  ← video → labeled row dataset for Paddle
-models/                         ← shipped checkpoints (ONNX + Paddle inference)
+tools/train_tesseract.py        ← Tesseract LSTM training
+scripts/build_tesseract_ncc_dataset.py  ← video → image/transcript pairs
+models/                         ← ONNX classifier and class labels
 dataset/                        ← scratch space for labeled crops (gitignored)
 ```

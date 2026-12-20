@@ -41,7 +41,6 @@ def window_factory(app, tmp_path, monkeypatch):
     monkeypatch.setattr(app_paths, "bundle_dir", lambda: bundle)
     monkeypatch.setattr(app_paths, "user_data_dir", lambda: user)
     monkeypatch.setattr(options, "list_capture_monitors", lambda: list(DISPLAYS))
-    monkeypatch.setattr(options.OptionsWindow, "_start_gpu_availability_probe", lambda self: None)
     monkeypatch.setattr(QMessageBox, "information", lambda *args: None)
     windows = []
 

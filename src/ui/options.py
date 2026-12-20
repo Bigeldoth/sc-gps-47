@@ -3,19 +3,18 @@
 Tabbed dialog that surfaces the contents of config.ini:
   - General: capture display, scan interval, overlay opacity, status bar
   - Navigation: guidance mode, optional 3D arrow, arrival radius and filters
-  - OCR: text engine, glyph engine, ONNX confidence threshold
+  - OCR: Tesseract executable, glyph engine, ONNX confidence threshold
   - Debug: capture-area outline, image dumps, verbose logging, log level
   - Hotkeys: 4 global shortcuts
 """
 import logging
 import sys
-from pathlib import Path
 
 from PyQt6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, QLabel,
                              QSlider, QPushButton, QTableWidget, QTableWidgetItem,
                              QHeaderView, QMessageBox, QKeySequenceEdit, QWidget,
                              QTabWidget, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-                             QFormLayout, QLineEdit, QScrollArea, QToolButton)
+                             QFormLayout, QLineEdit, QScrollArea, QToolButton, QFileDialog)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QUrl, QEvent
 from PyQt6.QtGui import QDesktopServices, QFont, QIcon
 
@@ -104,28 +103,6 @@ def request_background_tasks_stop():
         cancel = getattr(thread, "cancel", None)
         if callable(cancel):
             cancel()
-
-
-class _GpuProbeThread(QThread):
-    """Probes CUDA / paddle-GPU status off the UI thread.
-
-    The probe can spawn nvidia-smi and a sidecar-venv paddle import (~2.7 s
-    cold), so it must never run on the UI thread — otherwise the Options dialog
-    freezes for seconds on open. Results are memoised in engine_installer, so a
-    warm probe returns in ~5 ms.
-    """
-
-    done = pyqtSignal(bool, str, str)  # cuda_available, gpu_status, gpu_msg
-
-    def run(self):
-        cuda_available, gpu_status, gpu_msg = False, "no_gpu", ""
-        try:
-            from engine_installer import detect_cuda, detect_gpu_paddle_status
-            cuda_available = detect_cuda()
-            gpu_status, gpu_msg = detect_gpu_paddle_status()
-        except Exception:
-            logger.debug("GPU availability probe failed", exc_info=True)
-        self.done.emit(cuda_available, gpu_status, gpu_msg)
 
 
 class _UpdateCheckThread(QThread):
@@ -673,21 +650,34 @@ class OptionsWindow(QDialog):
     def _create_ocr_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
-        layout.addWidget(self._section_title("OCR Engines"))
+        layout.addWidget(self._section_title("Tesseract OCR"))
+        path_row = QHBoxLayout()
+        self.tesseract_path_edit = QLineEdit()
+        self.tesseract_path_edit.setAccessibleName("Tesseract executable")
+        self.tesseract_path_edit.setPlaceholderText("Detect Tesseract automatically")
+        self.tesseract_path_edit.setClearButtonEnabled(True)
+        path_row.addWidget(self.tesseract_path_edit, 1)
+        self.locate_tesseract_button = QPushButton("Browse…")
+        self.locate_tesseract_button.clicked.connect(self._locate_tesseract)
+        path_row.addWidget(self.locate_tesseract_button)
+        layout.addLayout(path_row)
+        self.tesseract_status = self._hint("")
+        self.tesseract_status.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.tesseract_status)
+        self.tesseract_path_edit.editingFinished.connect(self._refresh_tesseract_status)
+        self.tabs.currentChanged.connect(
+            lambda: self._refresh_tesseract_status() if self.tabs.currentWidget() is widget else None
+        )
+        self.download_tesseract_button = QPushButton("Download Tesseract for Windows")
+        self.download_tesseract_button.clicked.connect(self._download_tesseract)
+        layout.addWidget(self.download_tesseract_button, 0, Qt.AlignmentFlag.AlignLeft)
 
+        layout.addSpacing(10)
+        layout.addWidget(self._section_title("Coordinate recognition"))
         self._ocr_form = QFormLayout()
-
-        self.text_engine_combo = QComboBox()
-        self.text_engine_combo.addItems(["tesseract", "paddle"])
-        self._ocr_form.addRow("Text engine:", self.text_engine_combo)
-
         self.pipeline_mode_combo = QComboBox()
         self.pipeline_mode_combo.addItems(["hybrid", "full_text"])
         self._ocr_form.addRow("Pipeline mode:", self.pipeline_mode_combo)
-
-        self.paddle_device_combo = QComboBox()
-        self.paddle_device_combo.addItems(["cpu", "gpu"])
-        self._ocr_form.addRow("Paddle device:", self.paddle_device_combo)
 
         self.glyph_engine_combo = QComboBox()
         self.glyph_engine_combo.addItems(["ncc", "onnx"])
@@ -701,126 +691,47 @@ class OptionsWindow(QDialog):
 
         layout.addLayout(self._ocr_form)
 
-        self.text_engine_combo.currentIndexChanged.connect(self._update_engine_visibility)
+        self.pipeline_mode_combo.currentIndexChanged.connect(self._update_engine_visibility)
         self.glyph_engine_combo.currentIndexChanged.connect(self._update_engine_visibility)
-
-        # Engine management (install / detect Tesseract & Paddle).
-        button_row = QHBoxLayout()
-        self.manage_engines_button = QPushButton("Manage engines…")
-        self.manage_engines_button.clicked.connect(self._open_engine_manager)
-        button_row.addWidget(self.manage_engines_button)
-        button_row.addStretch()
-        layout.addLayout(button_row)
-
-        # Disable the GPU option if CUDA cannot be detected on this machine.
-        # Probed asynchronously so the dialog opens instantly (see
-        # _start_gpu_availability_probe); the GPU entry is greyed when it returns.
-        self._start_gpu_availability_probe()
-
         layout.addWidget(self._hint(
-            "Text engine = tesseract → fast, requires Tesseract-OCR installed.\n"
-            "Text engine = paddle → PaddleOCR (PP-OCRv4), pip-installable.\n"
-            "Pipeline mode = hybrid → NCC/ONNX glyphs first, text engine as "
-            "fallback for zone lines.\n"
-            "Pipeline mode = full_text → skip glyph stage, run the text engine "
-            "alone on the full HUD crop."
+            "Hybrid reads individual characters with ONNX or NCC and uses Tesseract to fill in missing data. "
+            "Full text uses Tesseract alone. Keep the HUD coordinates visible with r_DisplayInfo 2."
         ))
         layout.addStretch()
         widget.setLayout(layout)
         return widget
 
-    def _start_gpu_availability_probe(self):
-        """Kicks off the background CUDA/paddle-GPU probe.
-
-        Non-blocking: the GPU combo entry starts enabled (optimistic) and is
-        greyed by `_apply_gpu_status` once the probe finishes. Keeps a reference
-        to the thread so it isn't garbage-collected mid-run.
-        """
-        self._gpu_probe = retain_background_task(_GpuProbeThread())
-        self._gpu_probe.done.connect(self._apply_gpu_status)
-        self._gpu_probe.start()
-
-    def _apply_gpu_status(self, cuda_available, gpu_status, gpu_msg):
-        """Greys out the GPU choice when CUDA is missing or the local GPU is
-        too new for the current paddlepaddle build. Tristate-aware:
-          - 'ok'                     → GPU enabled
-          - 'needs_blackwell_wheel'  → GPU disabled, tooltip points at
-                                       Manage engines… → Migrate
-          - 'too_new' / 'no_gpu'     → GPU disabled, generic tooltip
-        """
-        gpu_index = self.paddle_device_combo.findText("gpu")
-        if gpu_index < 0:
-            return
-        model = self.paddle_device_combo.model()
-        item = model.item(gpu_index)
-
-        enable = cuda_available and gpu_status == "ok"
-        if item is not None:
-            item.setEnabled(enable)
-
-        if enable:
-            self.paddle_device_combo.setItemData(
-                gpu_index, "", Qt.ItemDataRole.ToolTipRole,
-            )
-            return
-
-        # GPU turned out unavailable — if it is the current selection, fall
-        # back to CPU (mirrors the saved-device handling in _load_current_values).
-        if self.paddle_device_combo.currentText() == "gpu":
-            cpu_idx = self.paddle_device_combo.findText("cpu")
-            if cpu_idx >= 0:
-                self.paddle_device_combo.setCurrentIndex(cpu_idx)
-
-        if gpu_status == "needs_blackwell_wheel":
-            tooltip = (
-                gpu_msg + "\n\nClick 'Manage engines…' → 'Migrate to Blackwell "
-                "wheel (cu129)' to enable GPU."
-            )
-        elif gpu_status == "too_new":
-            tooltip = gpu_msg
-        else:
-            tooltip = "CUDA runtime not detected on this machine"
-        self.paddle_device_combo.setItemData(
-            gpu_index, tooltip, Qt.ItemDataRole.ToolTipRole,
+    def _update_engine_visibility(self):
+        hybrid = self.pipeline_mode_combo.currentText() == "hybrid"
+        self._ocr_form.setRowVisible(self.glyph_engine_combo, hybrid)
+        self._ocr_form.setRowVisible(
+            self.onnx_threshold_spin, hybrid and self.glyph_engine_combo.currentText() == "onnx"
         )
 
-    def _update_engine_visibility(self):
-        """Show/hide OCR form rows and debug sections based on selected engines."""
-        is_paddle = self.text_engine_combo.currentText() == "paddle"
-        is_onnx = self.glyph_engine_combo.currentText() == "onnx"
+    def _refresh_tesseract_status(self):
+        """Show the same detection result as the OCR worker without running a binary."""
+        from ocr import resolve_tesseract_path
+        path = self.tesseract_path_edit.text().strip().strip('"')
+        resolved = resolve_tesseract_path(path)
+        if resolved:
+            self.tesseract_status.setText(f"Tesseract found at {resolved}")
+        else:
+            self.tesseract_status.setText("Tesseract not found. Install it or select the executable.")
+        self.download_tesseract_button.setVisible(not resolved and sys.platform == "win32")
 
-        # Paddle device row (OCR form)
-        lbl = self._ocr_form.labelForField(self.paddle_device_combo)
-        if lbl:
-            lbl.setVisible(is_paddle)
-        self.paddle_device_combo.setVisible(is_paddle)
+    def _locate_tesseract(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "Locate Tesseract", self.tesseract_path_edit.text(),
+            "Tesseract executable (tesseract.exe tesseract)",
+        )
+        if path:
+            self.tesseract_path_edit.setText(path)
+            self._refresh_tesseract_status()
 
-        # ONNX confidence threshold row (OCR form)
-        lbl = self._ocr_form.labelForField(self.onnx_threshold_spin)
-        if lbl:
-            lbl.setVisible(is_onnx)
-        self.onnx_threshold_spin.setVisible(is_onnx)
+    def _download_tesseract(self):
+        if not QDesktopServices.openUrl(QUrl("https://github.com/UB-Mannheim/tesseract/wiki")):
+            QMessageBox.warning(self, "Tesseract", "Could not open the Tesseract download page.")
 
-        # PaddleOCR diagnostic section (Debug tab)
-        if hasattr(self, "_paddle_diag_widget"):
-            self._paddle_diag_widget.setVisible(is_paddle)
-
-    def _open_engine_manager(self):
-        try:
-            from ui.engine_manager import EngineManagerDialog
-        except ImportError as exc:
-            QMessageBox.warning(
-                self, "Engine manager",
-                f"Engine manager unavailable: {exc}",
-            )
-            return
-        dlg = EngineManagerDialog(self, config_manager=self.config_manager)
-        dlg.exec()
-        # Re-evaluate availability after the user may have installed/migrated
-        # (the manager cleared the detection cache, so this re-probes).
-        self._start_gpu_availability_probe()
-
-    # ----- Debug tab -----
     def _create_debug_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
@@ -856,151 +767,9 @@ class OptionsWindow(QDialog):
             "have an I/O cost — leave them off during normal play."
         ))
 
-        # ── PaddleOCR diagnostic (only shown when text_engine = paddle) ─
-        self._paddle_diag_widget = QWidget()
-        paddle_diag_layout = QVBoxLayout(self._paddle_diag_widget)
-        paddle_diag_layout.setContentsMargins(0, 12, 0, 0)
-        paddle_diag_layout.addWidget(self._section_title("PaddleOCR diagnostic"))
-        paddle_diag_layout.addWidget(self._hint(
-            "Captures N live HUD strips, runs paddle on each, and saves the "
-            "raw image + an annotated visualisation + a JSON / Markdown "
-            "summary under diagnostics/paddle/<timestamp>/. The summary is "
-            "designed to be shared back to Claude for targeted improvement."
-        ))
-        diag_row = QHBoxLayout()
-        diag_row.addWidget(QLabel("Max samples:"))
-        self.paddle_diag_samples_spin = QSpinBox()
-        self.paddle_diag_samples_spin.setRange(1, 500)
-        self.paddle_diag_samples_spin.setValue(20)
-        diag_row.addWidget(self.paddle_diag_samples_spin)
-        diag_row.addWidget(QLabel("Interval (ms):"))
-        self.paddle_diag_interval_spin = QSpinBox()
-        self.paddle_diag_interval_spin.setRange(0, 5000)
-        self.paddle_diag_interval_spin.setSingleStep(50)
-        self.paddle_diag_interval_spin.setValue(200)
-        diag_row.addWidget(self.paddle_diag_interval_spin)
-        self.run_paddle_diag_button = QPushButton("Run PaddleOCR diagnostic")
-        self.run_paddle_diag_button.clicked.connect(self._on_run_paddle_diagnostic)
-        diag_row.addWidget(self.run_paddle_diag_button)
-        diag_row.addStretch()
-        paddle_diag_layout.addLayout(diag_row)
-        layout.addWidget(self._paddle_diag_widget)
-
         layout.addStretch()
         widget.setLayout(layout)
         return widget
-
-    def _on_run_paddle_diagnostic(self):
-        """Spawns the diagnostic in a QThread with a progress dialog.
-
-        Output paths are predictable (diagnostics/paddle/<timestamp>/) so the
-        user can share them back; the result message offers to open the
-        folder directly.
-        """
-        try:
-            from paddle_diagnose import run_diagnostic
-            from engine_installer import detect_paddleocr
-        except Exception as exc:
-            QMessageBox.critical(
-                self, "Diagnostic", f"Could not import diagnostic: {exc}",
-            )
-            return
-
-        if not detect_paddleocr().installed:
-            QMessageBox.warning(
-                self, "Diagnostic",
-                "PaddleOCR is not installed in this Python environment.\n"
-                "Use Options → OCR → Manage engines… first.",
-            )
-            return
-
-        max_samples = self.paddle_diag_samples_spin.value()
-        interval_ms = self.paddle_diag_interval_spin.value()
-        device = self.config_manager.get_paddle_device()
-
-        from PyQt6.QtCore import QThread, pyqtSignal
-        from PyQt6.QtWidgets import QProgressDialog
-
-        progress = QProgressDialog(
-            "Initialising PaddleOCR…", "Cancel", 0, max_samples, self,
-        )
-        progress.setWindowTitle("PaddleOCR diagnostic")
-        progress.setMinimumDuration(0)
-        progress.setAutoClose(False)
-        progress.setAutoReset(False)
-        progress.show()
-
-        class _DiagWorker(QThread):
-            tick = pyqtSignal(int, int, str)
-            done = pyqtSignal(str, str)  # (out_dir, error)
-
-            def __init__(self, max_samples, interval_ms, device):
-                super().__init__()
-                self._max = max_samples
-                self._int = interval_ms
-                self._device = device
-                self._cancelled = False
-
-            def cancel(self):
-                self._cancelled = True
-
-            def _on_progress(self, i, n, msg):
-                self.tick.emit(i, n, msg)
-                # Return False to stop the loop when the user clicks Cancel.
-                return not self._cancelled
-
-            def run(self):
-                try:
-                    out_dir = run_diagnostic(
-                        max_samples=self._max,
-                        interval_ms=self._int,
-                        device=self._device,
-                        progress=self._on_progress,
-                    )
-                    self.done.emit(str(out_dir), "")
-                except Exception as exc:
-                    self.done.emit("", str(exc))
-
-        worker = _DiagWorker(max_samples, interval_ms, device)
-
-        def _on_tick(i, n, msg):
-            progress.setValue(i)
-            progress.setLabelText(msg)
-
-        def _on_done(out_dir, error):
-            progress.close()
-            self.run_paddle_diag_button.setEnabled(True)
-            if error:
-                QMessageBox.critical(
-                    self, "Diagnostic failed", error,
-                )
-                return
-            summary_path = Path(out_dir) / "summary.md"
-            text = (
-                f"Diagnostic complete.\n\nOutput:\n{out_dir}\n\n"
-                f"Share `summary.md` + the annotated PNGs with Claude to iterate."
-            )
-            msg = QMessageBox(self)
-            msg.setIcon(QMessageBox.Icon.Information)
-            msg.setWindowTitle("Diagnostic complete")
-            msg.setText(text)
-            open_btn = msg.addButton("Open folder", QMessageBox.ButtonRole.AcceptRole)
-            msg.addButton(QMessageBox.StandardButton.Close)
-            msg.exec()
-            if msg.clickedButton() is open_btn:
-                import os, subprocess, sys as _sys
-                if _sys.platform == "win32":
-                    os.startfile(out_dir)
-                else:
-                    subprocess.Popen(["xdg-open", out_dir])
-
-        progress.canceled.connect(worker.cancel)
-        worker.tick.connect(_on_tick)
-        worker.done.connect(_on_done)
-        # Keep a reference so the QThread isn't GC'd mid-run.
-        self._diag_worker = retain_background_task(worker)
-        self.run_paddle_diag_button.setEnabled(False)
-        worker.start()
 
     # ----- Hotkeys tab -----
     def _create_hotkey_tab(self):
@@ -1341,25 +1110,11 @@ class OptionsWindow(QDialog):
         self.kalman_coast_s_spin.setValue(cfg.get_kalman_coast_s())
 
         # OCR
-        engine = cfg.get_ocr_engine()
-        idx = self.text_engine_combo.findText(engine)
-        if idx >= 0:
-            self.text_engine_combo.setCurrentIndex(idx)
+        self.tesseract_path_edit.setText(cfg.get_tesseract_path())
         mode = cfg.get_pipeline_mode()
         idx = self.pipeline_mode_combo.findText(mode)
         if idx >= 0:
             self.pipeline_mode_combo.setCurrentIndex(idx)
-        device = cfg.get_paddle_device()
-        idx = self.paddle_device_combo.findText(device)
-        if idx >= 0:
-            # If the saved device is GPU but it has been disabled, fall back to CPU.
-            model = self.paddle_device_combo.model()
-            item = model.item(idx)
-            if item is not None and not item.isEnabled():
-                cpu_idx = self.paddle_device_combo.findText("cpu")
-                self.paddle_device_combo.setCurrentIndex(cpu_idx if cpu_idx >= 0 else 0)
-            else:
-                self.paddle_device_combo.setCurrentIndex(idx)
         glyph = cfg.get_glyph_engine()
         idx = self.glyph_engine_combo.findText(glyph)
         if idx >= 0:
@@ -1547,9 +1302,8 @@ class OptionsWindow(QDialog):
             cfg.set_kalman_coast_s(self.kalman_coast_s_spin.value())
 
             # OCR
-            cfg.set_ocr_engine(self.text_engine_combo.currentText())
+            cfg.set_tesseract_path(self.tesseract_path_edit.text())
             cfg.set_pipeline_mode(self.pipeline_mode_combo.currentText())
-            cfg.set_paddle_device(self.paddle_device_combo.currentText())
             cfg.set_glyph_engine(self.glyph_engine_combo.currentText())
             self._set_cfg('OCR', 'onnx_confidence_threshold', f"{self.onnx_threshold_spin.value():.2f}")
 
