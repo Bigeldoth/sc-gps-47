@@ -63,6 +63,42 @@ def records(overlay, tmp_path):
     overlay._telemetry.close()
 
 
+@pytest.mark.parametrize("status", ["connected", "connecting", "stale", "unavailable"])
+def test_arrow_save_keeps_existing_stream_and_timer(overlay, monkeypatch, status):
+    pilot(overlay, time.monotonic() - .4)
+    overlay._flight.snapshot.return_value = TelemetrySnapshot(status, (), 2)
+    overlay._flight.reset_mock()
+    timer_id = overlay._flight_timer.timerId()
+    overlay.config_manager.config.set("Navigation", "arrow_enabled", "True")
+    read = Mock(return_value="replacement")
+    monkeypatch.setattr(main, "load_passphrase", read)
+    overlay._on_options_saved()
+    assert overlay._guidance_arrow is not None
+    assert overlay._flight_timer.timerId() == timer_id
+    read.assert_not_called()
+    overlay._flight.start.assert_not_called()
+    overlay._flight.stop.assert_not_called()
+    overlay._on_options_saved(passphrase_changed=True)
+    overlay._flight.start.assert_called_once_with("replacement")
+
+
+@pytest.mark.parametrize("value,expected", [("", "Enter passphrase"), (None, "Windows credential unavailable")])
+def test_local_credential_problem_is_not_a_game_rejection(overlay, monkeypatch, value, expected):
+    overlay.config_manager.config.set("Navigation", "mode", "beta")
+    monkeypatch.setattr(main, "load_passphrase", lambda: value)
+    overlay._on_options_saved()
+    overlay._flight.start.assert_not_called()
+    assert expected in overlay.flight_label.text()
+    monkeypatch.setattr(main, "load_passphrase", lambda: "fixture")
+    overlay._on_options_saved()
+    overlay._flight.start.assert_called_once_with("fixture")
+    overlay._flight.snapshot.return_value = TelemetrySnapshot("unauthenticated", (), 2)
+    overlay._refresh_flight()
+    assert "rejected" in overlay.flight_label.text()
+    overlay._on_options_saved()
+    assert overlay._flight.start.call_count == 2
+
+
 def test_log_pairs_raw_instruments_with_capture_not_latest_frame(overlay, records):
     t = time.monotonic() - .4
     pilot(overlay, t)

@@ -754,6 +754,7 @@ class GPSOverlay(QMainWindow):
         self._pos_buffer = []  # list[tuple[x, y, z]]
         self._POS_BUFFER_SIZE = 7
         self._flight = TelemetryClient()
+        self._credential_state = "unknown"
         self._flight_epoch = None
         self._last_flight_status = None
         self._last_raw_fix = None
@@ -1760,8 +1761,16 @@ class GPSOverlay(QMainWindow):
         self.flight_label.setVisible(self._beta)
         self._apply_compact_mode(self._compact_mode)
         if self._beta:
+            self._credential_state = "unavailable"
             try:
-                self._flight.start(load_passphrase())
+                passphrase = load_passphrase()
+                if passphrase:
+                    self._credential_state = "saved"
+                    self._flight.start(passphrase)
+                else:
+                    if passphrase is not None:
+                        self._credential_state = "missing"
+                    self._flight.stop()
             except Exception as exc:
                 # Exceptions escaping a Qt slot terminate the Windows GUI.
                 # Keep OCR usable even when the optional transport fails.
@@ -1829,17 +1838,23 @@ class GPSOverlay(QMainWindow):
         if status != self._last_flight_status:
             logger.info("Game telemetry: %s, flight instruments: %s", *status)
             self._last_flight_status = status
+            if self.options_window is not None and self.options_window.isVisible():
+                self.options_window.set_game_status(self._credential_state, snapshot.status)
         correction = None
         if sample is None:
             statuses = {
                 "off": "Telemetry unavailable" if self._beta else "Live",
-                "unauthenticated": "Check passphrase in Navigation",
+                "unauthenticated": "Passphrase rejected by game",
                 "connecting": "Connecting to game",
                 "connected": "Waiting for flight instruments",
                 "stale": "Telemetry paused",
                 "unavailable": "Waiting for game telemetry",
                 "error": "Telemetry unavailable",
             }
+            if self._beta and self._credential_state == "missing":
+                statuses["off"] = "Enter passphrase in Navigation"
+            elif self._beta and self._credential_state == "unavailable":
+                statuses["off"] = "Windows credential unavailable"
             text = "OCR  ·  " + statuses.get(snapshot.status, "Live")
         else:
             heading = sample.heading_deg
@@ -2208,6 +2223,7 @@ class GPSOverlay(QMainWindow):
                 self.options_window.shutdown_for_update_requested.connect(self.quit_application)
                 self.options_window.unlock_mfd_requested.connect(self._unlock_mfd)
                 self.options_window.reset_position_requested.connect(self._reset_mfd_position)
+            self.options_window.set_game_status(self._credential_state, self._flight.snapshot().status)
             self._bring_dialog_to_front(self.options_window)
         except Exception:
             logger.exception("Error opening options")
@@ -2235,7 +2251,7 @@ class GPSOverlay(QMainWindow):
                 3000,
             )
 
-    def _on_options_saved(self):
+    def _on_options_saved(self, passphrase_changed=False):
         self._apply_capture_monitor_setting()
         scan_interval = self.config_manager.get_scan_interval()
         self.timer.setInterval(scan_interval)
@@ -2250,8 +2266,15 @@ class GPSOverlay(QMainWindow):
         # from a clean state with the new noise std, which is the safe path —
         # the tracker re-seeds on the next OCR sample anyway.
         self._velocity_tracker = self._build_velocity_tracker()
-        if self._beta or self.config_manager.use_game_telemetry():
-            self._apply_flight_mode()
+        beta = self.config_manager.use_game_telemetry()
+        if self._beta or beta:
+            # A normal settings save must not tear down the game's live stream.
+            # Stale and unavailable streams already retry in the worker.
+            if (self._beta != beta or passphrase_changed
+                    or self._flight.snapshot().status in ("off", "error", "unauthenticated")):
+                self._apply_flight_mode()
+            else:
+                self._configure_guidance_arrow()
             self._reset_capture_navigation()
         logger.info("Velocity tracker rebuilt with updated Kalman settings")
 

@@ -5,6 +5,7 @@ Flight samples use the same local monotonic clock as screen capture, never the
 server's UTC clock. An epoch change invalidates any cached motion comparison.
 """
 import asyncio
+from contextlib import closing
 from dataclasses import dataclass
 import logging
 import math
@@ -116,6 +117,9 @@ async def _next_frame(stream, sequence):
 class TelemetryClient:
     def __init__(self):
         self._lock = threading.Lock()
+        # grpc.aio can still be releasing the previous Windows event loop
+        # after cancel() returns. Only workers wait for that teardown.
+        self._stream_lock = threading.Lock()
         self._snapshot = TelemetrySnapshot()
         self._worker = None
         self._task = None
@@ -164,15 +168,31 @@ class TelemetryClient:
             self._snapshot = TelemetrySnapshot(status, samples, previous.epoch + int(discontinuity))
 
     def _run(self, passphrase):
-        try:
-            asyncio.run(self._listen(passphrase))
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            # Optional dependency or transport failure: stay in OCR mode.
-            # Never include RPC details, headers or the passphrase in logs.
-            logging.getLogger(__name__).error("Game telemetry worker stopped (%s)", type(exc).__name__)
-            self._publish("error")
+        with self._stream_lock:
+            # Another Save or a switch to Live may have superseded us
+            # while the old loop was closing. Skip obsolete credentials.
+            with self._lock:
+                if threading.current_thread() is not self._worker:
+                    return
+            try:
+                # gRPC monitors a socket via add_reader. The default Windows
+                # Proactor loop can stall on channel teardown/re-creation.
+                # Select a compatible loop locally, leaving Qt and other
+                # asyncio users in the process untouched.
+                if hasattr(asyncio, "Runner"):
+                    with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop) as runner:
+                        runner.run(self._listen(passphrase))
+                else:  # Python 3.10
+                    with closing(asyncio.SelectorEventLoop()) as loop:
+                        loop.run_until_complete(self._listen(passphrase))
+            except asyncio.CancelledError:
+                # The traceback can retain the native channel until it is
+                # released here. Keep the stream lock through that cleanup.
+                pass
+            except Exception as exc:
+                # Never include RPC details, headers or the passphrase in logs.
+                logging.getLogger(__name__).error("Game telemetry worker stopped (%s)", type(exc).__name__)
+                self._publish("error")
 
     async def _listen(self, passphrase):
         with self._lock:

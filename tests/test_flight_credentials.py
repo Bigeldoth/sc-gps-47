@@ -21,16 +21,28 @@ def vault(monkeypatch):
 
 def test_credwrite_requires_text_and_credread_returns_utf16_bytes(vault):
     phrase = "mock-star-telemetry"
+    vault.CredRead.return_value = {"CredentialBlob": phrase.encode("utf-16-le")}
     assert credentials.save_passphrase(phrase)
     entry, flags = vault.CredWrite.call_args.args
     assert flags == 0
     assert entry["CredentialBlob"] == phrase
-    vault.CredRead.return_value = {"CredentialBlob": phrase.encode("utf-16-le")}
-    assert credentials.load_passphrase() == phrase
     vault.CredRead.assert_called_once_with(entry["TargetName"], entry["Type"])
+    assert credentials.load_passphrase() == phrase
 
 
-@pytest.mark.parametrize("blob,expected", [("test-text", "test-text"), (b"x", ""), (None, "")])
+def test_missing_is_distinct_from_unavailable_and_wrong_readback(vault, monkeypatch):
+    missing = OSError("no entry")
+    missing.winerror = 1168
+    vault.CredRead.side_effect = missing
+    assert credentials.load_passphrase() == ""
+    vault.CredRead.side_effect = None
+    vault.CredRead.return_value = {"CredentialBlob": "outdated"}
+    assert not credentials.save_passphrase("replacement")
+    monkeypatch.setattr(credentials, "win32cred", None)
+    assert credentials.load_passphrase() is None
+
+
+@pytest.mark.parametrize("blob,expected", [("test-text", "test-text"), (b"x", None), (None, None)])
 def test_read_text_or_invalid_credential(vault, blob, expected):
     vault.CredRead.return_value = {"CredentialBlob": blob}
     assert credentials.load_passphrase() == expected
@@ -42,5 +54,5 @@ def test_failure_never_exposes_credential(vault, caplog, error):
     vault.CredWrite.side_effect = error(phrase)
     vault.CredRead.side_effect = error(phrase)
     assert not credentials.save_passphrase(phrase)
-    assert credentials.load_passphrase() == ""
+    assert credentials.load_passphrase() is None
     assert phrase not in caplog.text

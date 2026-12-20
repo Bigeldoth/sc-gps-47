@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import os
 import queue
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -93,8 +94,14 @@ def local_service(monkeypatch):
         try:
             yield client, requests, packets
         finally:
+            worker = client._worker
             client.stop()
             server.stop(0).wait(timeout=2)
+            # Each test creates a fresh client. Do not let a previous client's
+            # gRPC event loop tear down while the next fixture starts.
+            if worker is not None:
+                worker.join(timeout=3)
+                assert not worker.is_alive()
 
 
 def _wait(client, status, count=0):
@@ -127,6 +134,73 @@ def test_rpc_authentication_and_stop(local_service):
     assert client.snapshot() == sc.TelemetrySnapshot("off", (), snapshot.epoch + 1)
     worker.join(timeout=2)
     assert not worker.is_alive()
+
+
+def test_replacement_waits_for_loop_teardown_and_skips_superseded_worker(local_service, monkeypatch):
+    client, requests, packets = local_service
+    listen = client._listen
+    entered = queue.Queue()
+    closing = threading.Event()
+    release = threading.Event()
+
+    async def delayed_teardown(phrase):
+        entered.put(threading.current_thread())
+        try:
+            await listen(phrase)
+        finally:
+            closing.set()
+            release.wait(timeout=3)
+
+    monkeypatch.setattr(client, "_listen", delayed_teardown)
+    client.start("example")
+    first = client._worker
+    try:
+        packets.put(_PACKET)
+        _wait(client, "connected", 1)
+        assert entered.get_nowait() is first
+        assert requests.get_nowait() == (b"", "Bearer example")
+        client.start("obsolete")
+        obsolete = client._worker
+        assert closing.wait(timeout=2)
+        assert client.snapshot().status == "connecting"
+        with pytest.raises(queue.Empty):
+            entered.get(timeout=0.1)
+        client.stop()
+        client.start("replacement")
+        current = client._worker
+    finally:
+        release.set()
+
+    _wait(client, "unauthenticated")
+    for worker in (first, obsolete, current):
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+    assert entered.get_nowait() is current
+    assert entered.empty()
+    assert requests.get_nowait() == (b"", "Bearer replacement")
+    assert requests.empty()
+
+
+def test_repeated_stream_replacement_and_live_shutdown(local_service):
+    client, requests, packets = local_service
+    workers = []
+    for i in range(6):
+        if i % 2:
+            client.stop()
+        client.start("example")
+        workers.append(client._worker)
+        assert requests.get(timeout=3) == (b"", "Bearer example")
+        if i == 0:
+            packets.put(_PACKET)
+            _wait(client, "connected", 1)
+
+    client.stop()
+    for worker in workers:
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+    assert client.snapshot().status == "off"
+    assert client.snapshot().samples == ()
+    assert requests.empty()
 
 
 def test_session_boundaries_clear_history(local_service, frame, monkeypatch):

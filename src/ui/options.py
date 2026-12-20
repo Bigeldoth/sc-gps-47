@@ -34,7 +34,9 @@ class PassphraseEdit(QLineEdit):
 
     def __init__(self):
         super().__init__()
-        self.setMaxLength(128)
+        # Keep one extra character so an oversized paste fails validation
+        # instead of silently replacing a working credential with a prefix.
+        self.setMaxLength(129)
         self.setAccessibleName("Game Telemetry Passphrase")
         self.setPlaceholderText("Game Telemetry Passphrase")
         self.setTextMargins(0, 0, 32, 0)
@@ -52,7 +54,14 @@ class PassphraseEdit(QLineEdit):
         layout.setContentsMargins(0, 0, 4, 0)
         layout.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.toggle.toggled.connect(self._set_revealed)
+        self.toggle.setEnabled(False)
+        self.textChanged.connect(self._on_text_changed)
         self._set_revealed(False)
+
+    def _on_text_changed(self, text):
+        self.toggle.setEnabled(bool(text))
+        if not text:
+            self.mask()
 
     def _set_revealed(self, visible):
         self.setEchoMode(self.EchoMode.Normal if visible else self.EchoMode.Password)
@@ -233,7 +242,7 @@ class _UpdateRecoveryThread(QThread):
 class OptionsWindow(QDialog):
     """Tabbed options dialog (dark MFD-style theme)."""
 
-    options_saved = pyqtSignal()
+    options_saved = pyqtSignal(bool)  # whether the stored game credential changed
     unlock_mfd_requested = pyqtSignal()
     reset_position_requested = pyqtSignal()
     shutdown_for_update_requested = pyqtSignal()
@@ -242,6 +251,8 @@ class OptionsWindow(QDialog):
         super().__init__(parent)
         self.config_manager = config_manager
         self.hotkey_listener = hotkey_listener
+        self._credential_state = "unknown"
+        self._passphrase_changed = False
         self._update_busy = False
         self._update_check_busy = False
         self._update_prepared = False
@@ -504,10 +515,9 @@ class OptionsWindow(QDialog):
         ))
         self.game_passphrase = PassphraseEdit()
         beta.addWidget(self.game_passphrase)
-        beta.addWidget(self._hint(
-            "Save to connect. Your passphrase is kept in Windows Credential Manager "
-            "under SpaceDrive/StarCitizen/Telemetry. Leave blank to reuse it."
-        ))
+        self.game_status = self._hint("")
+        beta.addWidget(self.game_status)
+        self.set_game_status("unknown", "off")
         beta.addWidget(self._section_title("3D guidance arrow"))
         arrow_row = QHBoxLayout()
         self.arrow_enabled_check = QCheckBox("Show arrow")
@@ -1452,24 +1462,64 @@ class OptionsWindow(QDialog):
                 action_item.setText(new_hotkey)
                 logger.info(f"Hotkey modified: {action} -> {new_hotkey}")
 
+    def set_game_status(self, credential_state, status):
+        """Only non-sensitive state crosses from the overlay into Settings."""
+        self._credential_state = credential_state
+        placeholder = "Game Telemetry Passphrase"
+        if credential_state == "saved":
+            placeholder = "Saved in Windows — leave blank to keep"
+            message = {
+                "connected": "Telemetry connected. Enter a new passphrase only to replace the saved one.",
+                "connecting": "Connecting to Star Citizen with your saved passphrase…",
+                "unavailable": "Waiting for Star Citizen. SpaceDrive will reconnect automatically.",
+                "stale": "Telemetry paused. SpaceDrive will reconnect automatically.",
+                "unauthenticated": "Star Citizen rejected the saved passphrase. Check the value in the game.",
+                "error": "Telemetry stopped. Save to retry with the saved passphrase.",
+            }.get(status, "SpaceDrive will use your saved passphrase when you save.")
+        elif credential_state == "missing":
+            message = "No passphrase saved. Enter it once to save it in Windows Credential Manager."
+        elif credential_state == "unavailable":
+            message = "Could not read Windows Credential Manager. Save to retry."
+        else:
+            message = "Enter your passphrase or leave blank to reuse one saved in Windows Credential Manager."
+        self.game_passphrase.setPlaceholderText(placeholder)
+        self.game_status.setText(message)
+
+    def _save_game_passphrase(self):
+        secret = self.game_passphrase.text()
+        if secret:
+            if len(secret) > 128 or not secret.strip() or not secret.isascii() or not secret.isprintable():
+                QMessageBox.warning(self, "Game telemetry",
+                                    "Use the game's printable ASCII passphrase (1–128 characters).")
+                return False
+            if self._credential_state == "saved" and secret == flight_credentials.load_passphrase():
+                return True
+            if not flight_credentials.save_passphrase(secret):
+                QMessageBox.warning(self, "Game telemetry",
+                                    "Could not save and verify the passphrase in Windows Credential Manager.")
+                return False
+            self._passphrase_changed = True
+            return True
+        if self._credential_state == "saved":
+            return True
+        saved = flight_credentials.load_passphrase()
+        if saved:
+            return True
+        if saved is None:
+            QMessageBox.warning(self, "Game telemetry", "Could not read Windows Credential Manager. Try again.")
+        else:
+            QMessageBox.warning(self, "Game telemetry", "Enter your Game Telemetry Passphrase.")
+        return False
+
     def _save_and_close(self):
         try:
             self.game_passphrase.mask()
             cfg = self.config_manager
             mode = self.navigation_mode.currentData()
-            if mode == "beta":
-                secret = self.game_passphrase.text()
-                if (secret and not secret.strip()) or (not secret and not flight_credentials.load_passphrase()):
-                    QMessageBox.warning(self, "Game telemetry", "Enter your Game Telemetry Passphrase.")
-                    self.tabs.setCurrentIndex(1)
-                    self.game_passphrase.setFocus()
-                    return
-                if secret and (not secret.isascii() or not secret.isprintable()):
-                    QMessageBox.warning(self, "Game telemetry", "Use the printable ASCII passphrase from the game.")
-                    return
-                if secret and not flight_credentials.save_passphrase(secret):
-                    QMessageBox.warning(self, "Game telemetry", "Windows Credential Manager is unavailable.")
-                    return
+            if mode == "beta" and not self._save_game_passphrase():
+                self.tabs.setCurrentIndex(1)
+                self.game_passphrase.setFocus()
+                return
             self.game_passphrase.clear()
             self._set_cfg('Navigation', 'mode', mode)
 
@@ -1520,15 +1570,16 @@ class OptionsWindow(QDialog):
 
             if cfg.save():
                 logger.info("Configuration saved successfully")
-                self.options_saved.emit()
+                self.options_saved.emit(self._passphrase_changed)
                 QMessageBox.information(self, "Success",
                                         "Settings have been saved successfully.")
                 self.accept()
             else:
                 QMessageBox.warning(self, "Error", "Failed to save configuration.")
-        except Exception as e:
-            logger.error(f"Error saving options: {e}")
-            QMessageBox.critical(self, "Error", f"An error occurred: {e}")
+        except Exception as exc:
+            # A credential provider may include input data in its error text.
+            logger.error("Error saving options (%s)", type(exc).__name__)
+            QMessageBox.critical(self, "Error", "Could not save settings. Check the log and try again.")
 
 
 class HotkeyEditDialog(QDialog):
