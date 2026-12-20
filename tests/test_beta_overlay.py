@@ -1,4 +1,5 @@
 """Exercise the actual overlay with synthetic telemetry and OCR, off screen."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -14,6 +15,7 @@ from PyQt6.QtWidgets import QApplication
 import app_paths
 import main
 from sc_telemetry import FlightSample, TelemetrySnapshot
+from telemetry import TelemetryRecorder
 
 
 @pytest.fixture
@@ -40,6 +42,79 @@ def overlay(tmp_path, monkeypatch):
 
 def fix(t, x=0):
     return dict(x=x, y=500., z=0., ooc="Daymar", t_capture=t)
+
+
+@pytest.fixture
+def records(overlay, tmp_path):
+    log = tmp_path / "flight.jsonl"
+    overlay._telemetry = TelemetryRecorder(log)
+    yield lambda: [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()]
+    overlay._telemetry.close()
+
+
+def test_log_pairs_raw_instruments_with_capture_not_latest_frame(overlay, records):
+    t = time.monotonic() - .4
+    pilot(overlay, t)
+    samples = (FlightSample(t - .05, 0, 0, True), FlightSample(t + .017, 87.125, 359.25, True),
+               FlightSample(t + .35, 185., 15., True))
+    overlay._flight.snapshot.return_value = TelemetrySnapshot("connected", samples, 2)
+    overlay._on_worker_result(fix(t))
+    row, = records()
+    assert row["mode"] == "beta" and row["telemetry_epoch"] == 2
+    assert row["t_telemetry"] == samples[1].t
+    assert row["telemetry_offset_ms"] == pytest.approx(17.)
+    assert row["hdg_deg"] == 359.25
+    assert row["brg_deg"] == pytest.approx(90)
+    assert row["heading_correction_deg"] == pytest.approx(90.75)
+    assert row["ship_speed_m_s"] == 87.125
+    assert row["speed_km_s"] == 0  # First OCR fix only seeds the tracker.
+    assert "fixture" not in json.dumps(row)
+
+
+def test_logged_rejection_and_dropout_keep_zero_readings_without_old_bearing(overlay, records):
+    t = time.monotonic() - .4
+    pilot(overlay, t, heading=0, speed=0)
+    overlay._on_worker_result(fix(t))
+    overlay._on_worker_result(fix(t + .2, .15))
+    overlay._on_worker_result(fix(t + .3, None))
+    overlay._on_worker_result(fix(t + .4, .001))
+    first, rejected, missing, recovered = records()
+    assert first["brg_deg"] == 90 and first["travel_limit_m"] is None
+    assert rejected["reason"] == "telemetry_speed"
+    assert rejected["ocr_displacement_m"] == pytest.approx(150)
+    assert rejected["travel_limit_m"] == pytest.approx(20)
+    assert missing["status"] == "no_read"
+    for row in (rejected, missing):
+        assert row["hdg_deg"] == row["ship_speed_m_s"] == 0
+        assert row["brg_deg"] is row["heading_correction_deg"] is None
+    assert recovered["fix_interval_s"] == pytest.approx(.4)
+    assert recovered["ocr_displacement_m"] == pytest.approx(1)
+    assert recovered["brg_deg"] is not None
+
+
+def test_log_never_substitutes_old_instruments_or_live_speed(overlay, records):
+    t = time.monotonic() - .8
+    overlay._on_worker_result(fix(t))
+    pilot(overlay, t + .1)
+    overlay._on_worker_result(fix(t + .7))
+    overlay._flight.snapshot.return_value = TelemetrySnapshot("stale", (), 3)
+    overlay._on_worker_result(dict(error="test", t_capture=t + .8))
+    rows = records()
+    assert [r["telemetry_status"] for r in rows] == ["off", "connected", "stale"]
+    for row in rows:
+        for field in ("t_telemetry", "telemetry_offset_ms", "ship_speed_m_s", "hdg_deg",
+                      "brg_deg", "heading_correction_deg"):
+            assert row[field] is None
+
+
+def test_space_target_logs_instruments_without_surface_bearing(overlay, records):
+    t = time.monotonic() - .4
+    pilot(overlay, t)
+    overlay.nav.set_target(-5, 500, 0, "Test", "Daymar", "space")
+    overlay._on_worker_result(fix(t))
+    row, = records()
+    assert row["hdg_deg"] == 45 and row["ship_speed_m_s"] == 0
+    assert row["brg_deg"] is row["heading_correction_deg"] is None
 
 
 def pilot(view, start, heading=45., speed=0.):

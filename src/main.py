@@ -26,7 +26,9 @@ from config_manager import ConfigManager
 from hotkey_listener import HotkeyListener
 from velocity_tracker import VelocityTracker
 from flight_credentials import load_passphrase
-from flight_navigation import compass_bearing_deg, heading_correction_deg, travel_limit_km
+from flight_navigation import (
+    compass_bearing_deg, heading_correction_deg, sample_at_capture, travel_limit_km,
+)
 from sc_telemetry import TelemetryClient
 from telemetry import create_session_recorder
 from ui.options import (OptionsWindow, _UpdateCheckThread, _UpdateRecoveryThread, retain_background_task,
@@ -1193,9 +1195,12 @@ class GPSOverlay(QMainWindow):
         self._worker_busy = False
         self._capture_outline_ready = True
         self._apply_capture_region_setting()
+        # Use the same stream epoch for the speed gate and its diagnostic record.
+        flight = self._flight.snapshot()
         if data.get('capture_unavailable'):
             self._capture_error = data['error']
             self.pos_label.setText('Capture monitor unavailable')
+            self._record_telemetry(data, "no_read", flight, reason="capture_unavailable")
             self._refresh_pos_color()
             self._refresh_nav_label()
             return
@@ -1211,7 +1216,7 @@ class GPSOverlay(QMainWindow):
         if "error" in data:
             # Don't touch displayed text — it will age via color.
             self._coast_guidance(t_capture)
-            self._record_telemetry(data, "no_read", reason="ocr_error")
+            self._record_telemetry(data, "no_read", flight, reason="ocr_error")
             self._refresh_pos_color()
             self._refresh_nav_label()
             return
@@ -1220,10 +1225,11 @@ class GPSOverlay(QMainWindow):
         # We only update current_data + text if OCR actually read a position.
         if data["x"] is not None:
             raw_pos = (data["x"], data["y"], data["z"])
-            accepted, reason = self._filter_position(data, raw_pos, t_capture)
+            gate = {}
+            accepted, reason = self._filter_position(data, raw_pos, t_capture, flight, gate)
             if accepted is None:
                 self._coast_guidance(t_capture)
-                self._record_telemetry(data, "rejected", reason=reason)
+                self._record_telemetry(data, "rejected", flight, reason=reason, gate=gate)
                 self._refresh_pos_color()
                 self._refresh_nav_label()
                 return
@@ -1271,18 +1277,18 @@ class GPSOverlay(QMainWindow):
                     self._smoothed_distance_km = a * dist_km + (1 - a) * prev
             self._last_raw_distance_km = dist_km
 
-            self._record_telemetry(data, "ok", raw_pos=raw_pos)
+            self._record_telemetry(data, "ok", flight, raw_pos=raw_pos, gate=gate)
         else:
             # OCR ran but parsed no coordinates (flare / scenery occlusion /
             # partial HUD): a genuine dropout — dead-reckon, then record it.
             self._coast_guidance(t_capture)
-            self._record_telemetry(data, "no_read", reason="no_coords")
+            self._record_telemetry(data, "no_read", flight, reason="no_coords")
 
         # Always refresh color (aging), even without new data.
         self._refresh_pos_color()
         self._refresh_nav_label()
 
-    def _record_telemetry(self, data, status, reason=None, raw_pos=None):
+    def _record_telemetry(self, data, status, flight, reason=None, raw_pos=None, gate=None):
         """Append one navigation telemetry record (no-op when disabled).
 
         ``status`` is one of ``"ok"`` (accepted read), ``"rejected"`` (misread
@@ -1294,12 +1300,17 @@ class GPSOverlay(QMainWindow):
         if rec is None:
             return
         tgt = self.nav.target
+        t_capture = data.get("t_capture")
+        sample = sample_at_capture(flight, t_capture) if self._beta else None
+        heading = sample.heading_deg if sample else None
+        bearing = self._surface_bearing(flight, sample) if sample and status == "ok" else None
+        gate = gate or {}
         if raw_pos is not None:
             rx, ry, rz = raw_pos
         else:
             rx, ry, rz = data.get("x"), data.get("y"), data.get("z")
         rec.record(
-            t_capture=data.get("t_capture"),
+            t_capture=t_capture,
             status=status,
             reason=reason,
             x=rx, y=ry, z=rz,
@@ -1312,6 +1323,18 @@ class GPSOverlay(QMainWindow):
             pitch_off=(self._smoothed_pitch_off if tgt else None),
             dist_km=(self._smoothed_distance_km if tgt else None),
             speed_km_s=round(self._velocity_tracker.speed_km_s, 6),
+            mode="beta" if self._beta else "live",
+            telemetry_status=flight.status,
+            telemetry_epoch=flight.epoch,
+            t_telemetry=sample.t if sample else None,
+            telemetry_offset_ms=round((sample.t - t_capture) * 1000, 3) if sample else None,
+            hdg_deg=heading,
+            brg_deg=bearing,
+            heading_correction_deg=heading_correction_deg(bearing, heading),
+            ship_speed_m_s=sample.speed_m_s if sample else None,
+            ocr_displacement_m=gate.get("ocr_displacement_m"),
+            travel_limit_m=gate.get("travel_limit_m"),
+            fix_interval_s=gate.get("fix_interval_s"),
             integrity=self._velocity_tracker.integrity,
             coord_age_s=self._coord_age_s(),
         )
@@ -1361,11 +1384,10 @@ class GPSOverlay(QMainWindow):
     # even needing the velocity gate.
     _SIGN_FLIP_MIRROR_TOL_KM = 5.0
 
-    def _filter_position(self, data, raw_pos, t_capture):
+    def _filter_position(self, data, raw_pos, t_capture, flight, gate):
         """Validate a fix before it reaches the median, POI manager or guidance."""
         if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in raw_pos):
             return None, "invalid_coordinates"
-        flight = self._flight.snapshot()
         zone = data.get("ooc")
         changed_zone = zone and self._last_known_ooc and not _zones_match(zone, self._last_known_ooc)
         previous = self._last_raw_fix
@@ -1385,7 +1407,11 @@ class GPSOverlay(QMainWindow):
                 and _zones_match(zone, self.current_data.get("ooc"))):
             limit = travel_limit_km(flight.samples, previous[0], t_capture)
         if limit is not None:
-            if math.dist(previous[1], raw_pos) > limit:
+            displacement = math.dist(previous[1], raw_pos)
+            if self._telemetry is not None:
+                gate.update(ocr_displacement_m=displacement * 1000, travel_limit_m=limit * 1000,
+                            fix_interval_s=t_capture - previous[0])
+            if displacement > limit:
                 return None, "telemetry_speed"
         elif previous and self._is_velocity_implausible(data, t_capture):
             return None, "implausible_velocity"
@@ -1692,6 +1718,17 @@ class GPSOverlay(QMainWindow):
         self._refresh_pos_color()
         self._refresh_flight()
 
+    def _surface_bearing(self, snapshot, sample):
+        """Use the same validated surface fix for on-screen and recorded bearings."""
+        age = self._coord_age_s()
+        if (sample.planetary and snapshot.epoch == self._flight_epoch
+                and not self._capture_error and age is not None and age < self._stale_threshold_s
+                and self._velocity_tracker.integrity == "FRESH"
+                and self._smoothed_distance_km is not None
+                and self._smoothed_distance_km * 1000 >= self._arrival_radius_m):
+            return compass_bearing_deg(self.current_data, self.nav.target)
+        return None
+
     def _refresh_flight(self):
         """Refresh heading independently of OCR, including rotations in place."""
         snapshot = self._flight.snapshot()
@@ -1711,20 +1748,14 @@ class GPSOverlay(QMainWindow):
             heading = sample.heading_deg
             hdg = "—" if heading is None else f"{round(heading) % 360:03d}°"
             text = f"HDG {hdg}   {sample.speed_m_s:.0f} m/s"
-            age = self._coord_age_s()
-            if (sample.planetary and snapshot.epoch == self._flight_epoch
-                    and not self._capture_error and age is not None and age < self._stale_threshold_s
-                    and self._velocity_tracker.integrity == "FRESH"
-                    and self._smoothed_distance_km is not None
-                    and self._smoothed_distance_km * 1000 >= self._arrival_radius_m):
-                bearing = compass_bearing_deg(self.current_data, self.nav.target)
-                correction = heading_correction_deg(bearing, heading)
-                if correction is not None:
-                    turn = round(correction)
-                    direction = "↑"
-                    if turn:
-                        direction = "→" if turn > 0 else "←"
-                    text += f"   BRG {round(bearing) % 360:03d}° {direction}{abs(turn)}°"
+            bearing = self._surface_bearing(snapshot, sample)
+            correction = heading_correction_deg(bearing, heading)
+            if correction is not None:
+                turn = round(correction)
+                direction = "↑"
+                if turn:
+                    direction = "→" if turn > 0 else "←"
+                text += f"   BRG {round(bearing) % 360:03d}° {direction}{abs(turn)}°"
         self.flight_label.setText(text)
         if self._has_compass_correction != (correction is not None):
             self._has_compass_correction = correction is not None

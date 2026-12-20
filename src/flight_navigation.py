@@ -15,6 +15,14 @@ _POSITION_MARGIN_M = 20.0
 _TRAVEL_MARGIN = 0.10
 
 
+def sample_at_capture(snapshot, t_capture):
+    """Pair a screenshot with the nearest local receipt, within two 20 Hz ticks."""
+    if snapshot.status != "connected" or not snapshot.samples or t_capture is None:
+        return None
+    sample = min(snapshot.samples, key=lambda s: abs(s.t - t_capture))
+    return sample if t_capture - _MAX_EDGE_S <= sample.t <= t_capture + _MAX_EDGE_S else None
+
+
 def travel_limit_km(samples, start_t, end_t) -> float | None:
     """Conservative displacement limit between two OCR capture times.
 

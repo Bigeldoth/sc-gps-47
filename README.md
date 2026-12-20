@@ -23,6 +23,23 @@ SpaceDrive continuously reads coordinates from the third text line of the game's
 Switch back to Live and save to disconnect. Flight data stays on this computer.
 SpaceDrive is an independent, free community project, unaffiliated with RSI and Cloud Imperium Games.
 
+### Logging a flight test
+
+Enable **Options → Debug → Record navigation telemetry** and save. Each OCR
+result adds a line to `%LOCALAPPDATA%\SpaceDrive\logs\telemetry-*.jsonl`.
+Disable recording after the flight. The log contains coordinates and target names.
+
+- `hdg_deg` and `ship_speed_m_s` come from the nearest local game sample within
+  100 ms of the screenshot. `speed_km_s` remains the OCR tracker estimate in km/s.
+- `brg_deg` is the calculated surface bearing for a valid accepted fix.
+  `heading_correction_deg` is the shortest signed turn from HDG to BRG (positive right).
+- `t_capture` and `t_telemetry` are local monotonic seconds. A positive
+  `telemetry_offset_ms` means the game sample arrived after capture.
+  `telemetry_epoch` separates discontinuous streams.
+- When speed validation runs, compare `ocr_displacement_m` with `travel_limit_m`
+  over `fix_interval_s` since the last accepted fix. A failed speed check sets
+  `reason` to `telemetry_speed`. Unavailable fields are null. Zero is a valid reading.
+
 ---
 
 ## Overview
