@@ -27,6 +27,8 @@ a = Analysis(
         ('assets\\spacedrive.ico', 'assets'),
         ('assets\\padek-theme.qss', 'assets'),  # Dark theme stylesheet
         ('assets\\tipeee.svg', 'assets'),  # Support button logo
+        ('assets\\eye.svg', 'assets'),
+        ('assets\\eye-off.svg', 'assets'),
         # Default config (user override goes in %LOCALAPPDATA%\SpaceDrive\)
         ('config.ini', '.'),
         ('VERSION', '.'),

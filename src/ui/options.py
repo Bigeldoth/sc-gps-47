@@ -15,8 +15,8 @@ from PyQt6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, QL
                              QSlider, QPushButton, QTableWidget, QTableWidgetItem,
                              QHeaderView, QMessageBox, QKeySequenceEdit, QWidget,
                              QTabWidget, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-                             QFormLayout, QLineEdit, QScrollArea)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QUrl
+                             QFormLayout, QLineEdit, QScrollArea, QToolButton)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QUrl, QEvent
 from PyQt6.QtGui import QDesktopServices, QFont, QIcon
 
 from app_paths import bundle_dir
@@ -27,6 +27,47 @@ logger = logging.getLogger(__name__)
 
 # Keep running workers alive independently of a dialog being closed or replaced.
 _BACKGROUND_TASKS = set()
+
+
+class PassphraseEdit(QLineEdit):
+    """Reveal only the text entered in this dialog, never the saved credential."""
+
+    def __init__(self):
+        super().__init__()
+        self.setMaxLength(128)
+        self.setAccessibleName("Game Telemetry Passphrase")
+        self.setPlaceholderText("Game Telemetry Passphrase")
+        self.setTextMargins(0, 0, 32, 0)
+        self.toggle = QToolButton(self)
+        self.toggle.setCheckable(True)
+        self.toggle.setFocusPolicy(Qt.FocusPolicy.TabFocus)
+        self.toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.toggle.setIconSize(QSize(20, 20))
+        self.toggle.setFixedSize(30, 30)
+        self.toggle.setStyleSheet("""
+            QToolButton { background: transparent; border: none; border-radius: 6px; padding: 0; }
+            QToolButton:hover, QToolButton:focus { background: rgba(111,232,255,36); }
+        """)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 4, 0)
+        layout.addWidget(self.toggle, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.toggle.toggled.connect(self._set_revealed)
+        self._set_revealed(False)
+
+    def _set_revealed(self, visible):
+        self.setEchoMode(self.EchoMode.Normal if visible else self.EchoMode.Password)
+        label = "Hide passphrase" if visible else "Show passphrase"
+        self.toggle.setAccessibleName(label)
+        self.toggle.setToolTip(label)
+        icon = "eye-off.svg" if visible else "eye.svg"
+        self.toggle.setIcon(QIcon(str(bundle_dir() / "assets" / icon)))
+
+    def mask(self):
+        self.toggle.setChecked(False)
+
+    def hideEvent(self, event):
+        self.mask()
+        super().hideEvent(event)
 
 
 def retain_background_task(thread):
@@ -462,11 +503,7 @@ class OptionsWindow(QDialog):
             "& Head Tracking. Choose Local Only and keep the debug HUD on for coordinates. "
             "SpaceDrive reads flight instruments locally and falls back to OCR."
         ))
-        self.game_passphrase = QLineEdit()
-        self.game_passphrase.setMaxLength(128)
-        self.game_passphrase.setEchoMode(QLineEdit.EchoMode.Password)
-        self.game_passphrase.setAccessibleName("Game Telemetry Passphrase")
-        self.game_passphrase.setPlaceholderText("Game Telemetry Passphrase")
+        self.game_passphrase = PassphraseEdit()
         beta.addWidget(self.game_passphrase)
         beta.addWidget(self._hint(
             "Save to connect. Your passphrase is kept in Windows Credential Manager "
@@ -1216,6 +1253,12 @@ class OptionsWindow(QDialog):
             return
         super().reject()
 
+    def changeEvent(self, event):
+        if (event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow()
+                and hasattr(self, "game_passphrase")):
+            self.game_passphrase.mask()
+        super().changeEvent(event)
+
     def closeEvent(self, event):
         if self._update_busy or self._update_prepared:
             event.ignore()
@@ -1368,6 +1411,7 @@ class OptionsWindow(QDialog):
 
     def _save_and_close(self):
         try:
+            self.game_passphrase.mask()
             cfg = self.config_manager
             mode = self.navigation_mode.currentData()
             if mode == "beta":

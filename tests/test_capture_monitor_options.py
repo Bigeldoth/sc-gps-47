@@ -11,6 +11,8 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PyQt6.QtWidgets import QApplication, QMessageBox
+from PyQt6.QtCore import Qt
+from PyQt6.QtTest import QTest
 
 import app_paths
 from config_manager import ConfigManager
@@ -58,6 +60,50 @@ def window_factory(app, tmp_path, monkeypatch):
         window.close()
         window.deleteLater()
     app.processEvents()
+
+
+def test_eye_only_reveals_typed_text_and_resets_on_tab_or_mode_change(window_factory, monkeypatch):
+    def forbid_read():
+        pytest.fail("The eye button must never read the Windows credential")
+
+    monkeypatch.setattr(options.flight_credentials, "load_passphrase", forbid_read)
+    window = window_factory()
+    window.show()
+    window.tabs.setCurrentIndex(1)
+    window.navigation_mode.setCurrentIndex(window.navigation_mode.findData("beta"))
+    field = window.game_passphrase
+    field.setText("test-phrase")
+    assert field.echoMode() == field.EchoMode.Password
+    assert not field.toggle.icon().isNull()
+    QTest.mouseClick(field.toggle, Qt.MouseButton.LeftButton)
+    assert field.displayText() == "test-phrase"
+    assert field.toggle.accessibleName() == "Hide passphrase"
+    assert not field.toggle.icon().isNull()
+    QTest.mouseClick(field.toggle, Qt.MouseButton.LeftButton)
+    assert field.displayText() != field.text()
+    field.toggle.click()
+    window.tabs.setCurrentIndex(0)
+    window.tabs.setCurrentIndex(1)
+    assert field.echoMode() == field.EchoMode.Password
+    field.toggle.click()
+    window.navigation_mode.setCurrentIndex(0)
+    window.navigation_mode.setCurrentIndex(1)
+    assert field.echoMode() == field.EchoMode.Password
+    assert field.text() == "test-phrase"
+
+
+def test_failed_save_remasks_typed_secret(window_factory, monkeypatch):
+    window = window_factory()
+    window.navigation_mode.setCurrentIndex(1)
+    field = window.game_passphrase
+    field.setText("fixture")
+    field.toggle.click()
+    monkeypatch.setattr(options.flight_credentials, "save_passphrase", lambda value: False)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *args: None)
+    window._save_and_close()
+    assert field.echoMode() == field.EchoMode.Password
+    assert field.text() == "fixture"
+    assert not ConfigManager().use_game_telemetry()
 
 
 def test_beta_mode_persists_without_storing_the_passphrase(window_factory, monkeypatch, tmp_path):
