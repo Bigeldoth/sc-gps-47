@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import sys
+from unittest.mock import Mock
 
 import pytest
 
@@ -37,6 +38,52 @@ def test_hidden_until_valid_correction_and_never_activates(app):
         arrow.set_guidance(unavailable)
         assert not arrow.isVisible()
     owner.close()
+
+
+def test_signal_change_repaints_same_angle_and_restores_normal_style(app, monkeypatch):
+    arrow = GuidanceArrow(scale=85, locked=True)
+    arrow.set_guidance(-36)
+    live = arrow.grab().toImage()
+    update = Mock(wraps=arrow.update)
+    monkeypatch.setattr(arrow, "update", update)
+    arrow.set_guidance(-36, signal_lost=True)
+    update.assert_called_once_with()
+    assert arrow.isVisible() and arrow._signal_lost
+    assert arrow._angle == -36
+    assert arrow.windowFlags() & Qt.WindowType.WindowTransparentForInput
+    assert arrow.grab().toImage() != live
+    arrow.set_guidance(-36, signal_lost=True)
+    update.assert_called_once_with()  # No continuous repaint while frozen.
+    arrow.set_guidance(-36)
+    assert update.call_count == 2
+    assert not arrow._signal_lost and arrow.grab().toImage() == live
+    arrow.set_guidance(-36, signal_lost=True)
+    arrow.set_guidance(None, signal_lost=True)
+    assert arrow.isHidden() and arrow._angle is None and not arrow._signal_lost
+    arrow.close()
+
+
+@pytest.mark.parametrize("size", [122, 288])
+@pytest.mark.parametrize("heading,side", [(0, -1), (180, 1)])
+def test_lost_amber_face_and_badge_leave_course_dot_visible(app, size, heading, side):
+    image = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
+    image.fill(Qt.GlobalColor.transparent)
+    painter = QPainter(image)
+    paint_guidance_arrow(painter, size, heading, signal_lost=True)
+    painter.end()
+
+    def at(x, y):
+        return image.pixelColor(round((80 + x) * size / 160), round((80 + y) * size / 160))
+
+    face = at(-5, side * 16)
+    assert face.red() > face.green() > face.blue()
+    dot = at(0, side * 72)
+    assert dot.red() > 235 and dot.green() > 190 and dot.blue() < 220
+    # Each vector glyph has lit strokes on the side opposite the course dot.
+    for x in (-20, -10, 1, 16):
+        strokes = [at(x + dx, -side * 66 + dy) for dx in (-1, 0, 1) for dy in range(-4, 5)]
+        assert any(c.red() > 200 and c.green() > 145 and c.blue() < 135 for c in strokes)
+    assert all(image.pixelColor(size // 2, y).alpha() == 0 for y in (0, size - 1))
 
 
 def test_drag_persists_only_when_unlocked(app):

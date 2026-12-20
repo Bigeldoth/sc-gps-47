@@ -309,10 +309,79 @@ def test_arrow_follows_latest_hdg_without_waiting_for_ocr(overlay, monkeypatch):
     assert arrow.isVisible()  # A single missing frame at rest.
     monkeypatch.setattr(overlay, "_coord_age_s", lambda: 1.4)
     overlay._refresh_flight()
-    assert arrow.isHidden()
+    assert arrow.isVisible() and arrow._signal_lost
+    assert arrow._angle == pytest.approx(-30)
+    assert "BRG" not in overlay.flight_label.text()
+    # HDG is still live but the old direction must stay frozen until a new fix.
+    current = FlightSample(t + .5, 0., 250, True)
+    overlay._flight.snapshot.return_value = TelemetrySnapshot("connected", (current,), 2)
+    overlay._refresh_flight()
+    assert "HDG 250" in overlay.flight_label.text() and arrow._angle == pytest.approx(-30)
     overlay._flight.snapshot.return_value = TelemetrySnapshot("stale", (), 3)
     overlay._refresh_flight()
-    assert arrow.isHidden()
+    assert arrow.isVisible() and arrow._signal_lost
+    assert arrow._angle == pytest.approx(-30)
     overlay.config_manager.config.set("Navigation", "mode", "live")
     overlay._apply_flight_mode()
     assert overlay._guidance_arrow is None
+    assert overlay._last_arrow_turn is None
+
+
+def test_arrow_holds_through_missing_instruments_and_recovers_on_a_new_fix(overlay, records):
+    t = time.monotonic() - .4
+    overlay.config_manager.config.set("Navigation", "arrow_enabled", "True")
+    pilot(overlay, t, heading=90.)
+    arrow = overlay._guidance_arrow
+    overlay._on_worker_result(fix(t))
+    overlay._refresh_flight()
+    assert arrow._angle == pytest.approx(0) and not arrow._signal_lost
+    overlay._flight.snapshot.return_value = TelemetrySnapshot("unavailable", (), 3)
+    # Position scans can continue after a disconnect. A stream epoch change
+    # must clear the filter but preserve the amber display.
+    overlay._on_worker_result(fix(t + .1))
+    overlay._refresh_flight()
+    assert arrow.isVisible() and arrow._signal_lost and arrow._angle == pytest.approx(0)
+    assert overlay._bearing.value is None
+    assert records()[-1]["heading_correction_deg"] is None
+    overlay.is_visible = False
+    overlay._refresh_flight()
+    assert arrow.isHidden()
+    overlay.is_visible = True
+    overlay._flight.snapshot.return_value = TelemetrySnapshot(
+        "connected", (FlightSample(t + .3, 0., 125., True),), 4)
+    overlay._refresh_flight()
+    assert arrow.isVisible() and arrow._signal_lost and arrow._angle == pytest.approx(0)
+    overlay._on_worker_result(fix(t + .3))
+    overlay._refresh_flight()
+    assert arrow.isVisible() and not arrow._signal_lost and arrow._angle == pytest.approx(-35)
+    assert records()[-1]["heading_correction_deg"] == pytest.approx(-35)
+
+
+@pytest.mark.parametrize("event", ["arrival", "retarget", "reset", "zone", "disabled"])
+def test_held_arrow_is_cleared_on_navigation_end(overlay, event):
+    t = time.monotonic() - .4
+    overlay.config_manager.config.set("Navigation", "arrow_enabled", "True")
+    pilot(overlay, t)
+    arrow = overlay._guidance_arrow
+    overlay._on_worker_result(fix(t))
+    overlay._refresh_flight()
+    overlay._flight.snapshot.return_value = TelemetrySnapshot("stale", (), 3)
+    overlay._refresh_flight()
+    assert arrow.isVisible() and arrow._signal_lost
+    if event == "arrival":
+        overlay._arrival_radius_m = 6000
+        overlay._on_worker_result(fix(t + .1))
+    elif event == "retarget":
+        overlay._on_goto_requested(dict(x=-1., y=500., z=0., name="New POI", ooc="Daymar", kind="surface"))
+    elif event == "reset":
+        overlay.tray_icon = Mock()
+        overlay.reset_velocity_tracker()
+    elif event == "zone":
+        for i in (1, 2):
+            overlay._on_worker_result(dict(fix(t + .1 * i), ooc="Other"))
+    else:
+        overlay.config_manager.config.set("Navigation", "arrow_enabled", "False")
+        overlay._configure_guidance_arrow()
+    overlay._refresh_flight()
+    assert not arrow.isVisible()
+    assert overlay._last_arrow_turn is None

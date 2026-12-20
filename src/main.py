@@ -757,6 +757,7 @@ class GPSOverlay(QMainWindow):
         self._pending_zone = None
         self._bearing = BearingStabilizer()
         self._guidance_arrow = None
+        self._last_arrow_turn = None
         self._has_compass_correction = False
         self._beta = self.config_manager.use_game_telemetry()
 
@@ -1431,7 +1432,7 @@ class GPSOverlay(QMainWindow):
         if gate.get("zone_pending"):
             return None, "zone_pending"
         if changed_zone or new_epoch or (previous and t_capture - previous[0] > 5.0):
-            self._reset_bearing()
+            self._reset_bearing(clear_arrow=bool(changed_zone))
             self._pending_zone = None
             self._velocity_tracker.reset()
             self._pos_buffer.clear()
@@ -1711,8 +1712,8 @@ class GPSOverlay(QMainWindow):
         if not self.nav.target:
             return
         if vt.integrity == "LOST":
-            # Too stale to dead-reckon: drop the arrow (colour aging + the LOST
-            # tag already signal the loss); leave the last distance frozen.
+            # Stop predicting the velocity-based guidance. The optional
+            # ship dial retains its own display-only last known direction.
             self._smoothed_yaw_off = None
             self._smoothed_pitch_off = None
             return
@@ -1765,6 +1766,7 @@ class GPSOverlay(QMainWindow):
     def _configure_guidance_arrow(self):
         cfg = self.config_manager
         if not self._beta or not cfg.get_arrow_enabled():
+            self._last_arrow_turn = None
             if self._guidance_arrow is not None:
                 self._guidance_arrow.close()
                 self._guidance_arrow.deleteLater()
@@ -1777,18 +1779,21 @@ class GPSOverlay(QMainWindow):
         self._guidance_arrow.set_locked(cfg.get_arrow_locked())
         self._guidance_arrow.set_position(*cfg.get_arrow_position())
 
-    def _reset_bearing(self):
+    def _reset_bearing(self, *, clear_arrow=False):
         self._bearing.reset()
         self._has_compass_correction = False
-        if self._guidance_arrow is not None:
-            self._guidance_arrow.set_guidance(None)
+        if clear_arrow:
+            self._last_arrow_turn = None
+            if self._guidance_arrow is not None:
+                self._guidance_arrow.set_guidance(None)
 
     def _update_surface_bearing(self, flight, t_capture):
         """One BRG update per accepted OCR frame, independent of the HDG timer."""
         sample = sample_at_capture(flight, t_capture) if self._beta else None
-        if (not sample or not sample.planetary or self._smoothed_distance_km is None
-                or self._smoothed_distance_km * 1000 < self._arrival_radius_m):
-            self._reset_bearing()
+        arrived = (self._smoothed_distance_km is not None
+                   and self._smoothed_distance_km * 1000 < self._arrival_radius_m)
+        if not sample or not sample.planetary or self._smoothed_distance_km is None or arrived:
+            self._reset_bearing(clear_arrow=arrived)
             return
         raw = compass_bearing_deg(self.current_data, self.nav.target)
         self._bearing.update(raw, t_capture, sample.speed_m_s, self.nav.target)
@@ -1808,6 +1813,21 @@ class GPSOverlay(QMainWindow):
                 and age < 1.25 and self._pending_zone is None):
             return self._bearing.value
         return None
+
+    def _refresh_guidance_arrow(self, correction):
+        """Only the dial can hold a previous turn. Never feed it into BRG or the log."""
+        arrow = self._guidance_arrow
+        if arrow is None:
+            return
+        target = self.nav.target
+        if self._last_arrow_turn is not None and self._last_arrow_turn[0] is not target:
+            self._last_arrow_turn = None
+        if target is not None and correction is not None:
+            self._last_arrow_turn = (target, correction)
+        if not self.is_visible or self._quitting or self._last_arrow_turn is None:
+            arrow.set_guidance(None)
+            return
+        arrow.set_guidance(self._last_arrow_turn[1], signal_lost=correction is None)
 
     def _refresh_flight(self):
         """Refresh heading independently of OCR, including rotations in place."""
@@ -1848,8 +1868,7 @@ class GPSOverlay(QMainWindow):
                     direction = "→" if turn > 0 else "←"
                 text += f"   BRG {round(bearing) % 360:03d}° {direction}{abs(turn)}°"
         self.flight_label.setText(text)
-        if self._guidance_arrow is not None:
-            self._guidance_arrow.set_guidance(correction if self.is_visible and not self._quitting else None)
+        self._refresh_guidance_arrow(correction)
         if self._has_compass_correction != (correction is not None):
             self._has_compass_correction = correction is not None
             self._refresh_nav_label()
@@ -1878,7 +1897,12 @@ class GPSOverlay(QMainWindow):
             self._overlay_message = None
 
         if not self.nav.target:
-            self.nav_label.setText("NO TARGET")
+            prompt = "NO TARGET"
+            if self._guidance_arrow is not None:
+                shortcut = self.config_manager.get_hotkey("open_poi_manager")
+                if shortcut:
+                    prompt += f"\n{shortcut.upper()}  ·  Select surface POI > GO"
+            self.nav_label.setText(prompt)
             self.nav_label.setStyleSheet(f"color: #4F5965; font-size: 9pt; {_font_css}")
             return
 
@@ -1897,7 +1921,8 @@ class GPSOverlay(QMainWindow):
         name = self.nav.target['name']
 
         if self._smoothed_distance_km is None:
-            self.nav_label.setText(f"▶ {name}\n  ---")
+            hint = "Waiting for HUD coordinates" if self._guidance_arrow is not None else "---"
+            self.nav_label.setText(f"▶ {name}\n  {hint}")
             self.nav_label.setStyleSheet(f"color: #4F5965; font-size: 9pt; {_font_css}")
             return
 
@@ -2066,10 +2091,12 @@ class GPSOverlay(QMainWindow):
                 import ctypes
                 # HWND_TOPMOST = -1
                 # flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-                ctypes.windll.user32.SetWindowPos(
-                    int(self.winId()), -1, 0, 0, 0, 0,
-                    0x0001 | 0x0002 | 0x0010,
-                )
+                for window in (self, self._guidance_arrow):
+                    if window is not None and window.isVisible():
+                        ctypes.windll.user32.SetWindowPos(
+                            int(window.winId()), -1, 0, 0, 0, 0,
+                            0x0001 | 0x0002 | 0x0010,
+                        )
             except Exception:
                 pass  # best-effort; Qt raise_() above already ran
 
@@ -2287,7 +2314,7 @@ class GPSOverlay(QMainWindow):
             logger.error("Could not request OCR reload: %s", exc)
 
     def _on_destination_changed(self, poi):
-        self._reset_bearing()
+        self._reset_bearing(clear_arrow=True)
         self.nav.set_target(
             poi["x"], poi["y"], poi["z"], poi["name"],
             ooc=poi.get("ooc"), kind=poi.get("kind", "space"),
@@ -2302,7 +2329,7 @@ class GPSOverlay(QMainWindow):
         logger.info(f"Destination set: {poi['name']}")
 
     def _on_goto_requested(self, poi):
-        self._reset_bearing()
+        self._reset_bearing(clear_arrow=True)
         self.nav.set_target(
             poi["x"], poi["y"], poi["z"], poi["name"],
             ooc=poi.get("ooc"), kind=poi.get("kind", "space"),
@@ -2344,7 +2371,7 @@ class GPSOverlay(QMainWindow):
         self._pos_buffer.clear()
         self._last_raw_fix = None
         self._pending_zone = None
-        self._reset_bearing()
+        self._reset_bearing(clear_arrow=True)
         self._smoothed_yaw_off = None
         self._smoothed_pitch_off = None
         self._last_raw_yaw_off = None
@@ -2450,7 +2477,7 @@ class GPSOverlay(QMainWindow):
         if self._quitting:
             return
         self._quitting = True
-        self._reset_bearing()
+        self._reset_bearing(clear_arrow=True)
         self._flight_timer.stop()
         self._flight.stop()
         request_background_tasks_stop()
