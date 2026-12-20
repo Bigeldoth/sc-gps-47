@@ -6,6 +6,10 @@ All notable changes to this project. Format inspired by [Keep a Changelog](https
 
 ## [Unreleased]
 
+### SpaceDrive 2.0
+- Optional Beta mode adds ship compass, speed and experimental surface guidance through the local Star Citizen telemetry service. Live remains the default.
+- Validate OCR displacement against time-aligned ship speed and reject inconsistent fixes before updating the display or sharing a position with the POI manager.
+
 ### Plan
 - Phase A of OCR optimization plan: color channel preprocessing (inspired by SC_OCR).
 - See [`docs/OCR_OPTIMIZATION_PLAN.md`](docs/OCR_OPTIMIZATION_PLAN.md).

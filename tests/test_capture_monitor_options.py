@@ -60,6 +60,27 @@ def window_factory(app, tmp_path, monkeypatch):
     app.processEvents()
 
 
+def test_beta_mode_persists_without_storing_the_passphrase(window_factory, monkeypatch, tmp_path):
+    window = window_factory()
+    assert window.navigation_mode.currentData() == "live"
+    saved = []
+    monkeypatch.setattr(options.flight_credentials, "save_passphrase", lambda key: saved.append(key) or True)
+    window.navigation_mode.setCurrentIndex(window.navigation_mode.findData("beta"))
+    assert not window.game_settings.isHidden()
+    window.game_passphrase.setText("test-token-for-local-fixture")
+    window._save_and_close()
+    assert saved == ["test-token-for-local-fixture"]
+    assert not window.game_passphrase.text()
+    assert ConfigManager().use_game_telemetry()
+    assert saved[0] not in (tmp_path / "user/config.ini").read_text(encoding="utf-8")
+    reopened = window_factory()
+    assert reopened.navigation_mode.currentData() == "beta"
+    assert not reopened.game_passphrase.text()
+    reopened.navigation_mode.setCurrentIndex(0)
+    reopened._save_and_close()
+    assert not ConfigManager().use_game_telemetry()
+
+
 def test_manual_display_choice_is_available_with_debug_disabled_and_persists(window_factory):
     window = window_factory()
     combo = window.capture_monitor_combo

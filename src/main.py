@@ -25,6 +25,9 @@ from navigation import (
 from config_manager import ConfigManager
 from hotkey_listener import HotkeyListener
 from velocity_tracker import VelocityTracker
+from flight_credentials import load_passphrase
+from flight_navigation import compass_bearing_deg, heading_correction_deg, travel_limit_km
+from sc_telemetry import TelemetryClient
 from telemetry import create_session_recorder
 from ui.options import (OptionsWindow, _UpdateCheckThread, _UpdateRecoveryThread, retain_background_task,
                         background_tasks_running, request_background_tasks_stop)
@@ -746,6 +749,11 @@ class GPSOverlay(QMainWindow):
         # the cluster, ignores 1-2 outliers). 7 samples ≈ 1.4 s at 200 ms.
         self._pos_buffer = []  # list[tuple[x, y, z]]
         self._POS_BUFFER_SIZE = 7
+        self._flight = TelemetryClient()
+        self._flight_epoch = None
+        self._last_raw_fix = None
+        self._has_compass_correction = False
+        self._beta = self.config_manager.use_game_telemetry()
 
         # Temporary message displayed in nav_label: (text, expire_monotonic_ts).
         self._overlay_message = None
@@ -806,6 +814,12 @@ class GPSOverlay(QMainWindow):
         self.pos_label.setStyleSheet("color: #6FE8FF; background: transparent;")
         inner.addWidget(self.pos_label)
 
+        self.flight_label = QLabel()
+        self.flight_label.setFont(QFont("Consolas", 10, QFont.Weight.Bold))
+        self.flight_label.setContentsMargins(10, 2, 10, 3)
+        self.flight_label.setStyleSheet("color: #D9A368; background: transparent;")
+        inner.addWidget(self.flight_label)
+
         self.sep2 = QFrame()
         self.sep2.setFrameShape(QFrame.Shape.HLine)
         self.sep2.setStyleSheet("background: rgba(238,243,246,12); border: none; max-height: 1px;")
@@ -828,6 +842,9 @@ class GPSOverlay(QMainWindow):
         self._dot_opacity = True
 
         self.init_window_properties()
+        self._flight_timer = QTimer(self)
+        self._flight_timer.timeout.connect(self._refresh_flight)
+        self._apply_flight_mode()
         self.setup_tray_icon()
         self._setup_worker_thread()
 
@@ -1112,6 +1129,7 @@ class GPSOverlay(QMainWindow):
             'x': None, 'y': None, 'z': None, 'ooc': None, 'location': 'Unknown',
         }
         self._pos_buffer.clear()
+        self._last_raw_fix = None
         self._velocity_tracker.reset()
         self._last_coord_ts = None
         self._last_known_ooc = None
@@ -1187,6 +1205,8 @@ class GPSOverlay(QMainWindow):
         # Fed to the velocity tracker so dt reflects the frame interval, not the
         # variable OCR-handling latency on this thread.
         t_capture = data.get("t_capture")
+        if t_capture is None:
+            t_capture = time.monotonic()
 
         if "error" in data:
             # Don't touch displayed text — it will age via color.
@@ -1199,55 +1219,29 @@ class GPSOverlay(QMainWindow):
         # A scan returning None must NOT erase last known value.
         # We only update current_data + text if OCR actually read a position.
         if data["x"] is not None:
-            # Reject by implausible velocity (Phase B): if new position
-            # implies speed > 100 km/s vs last scan, probably OCR hallucination.
-            # Keep previous value. Outside quantum drive, SC vessels cap
-            # around 1-2 km/s — 100 km/s gives comfortable margin
-            # for post-quantum jumps.
-            if self._is_velocity_implausible(data):
+            raw_pos = (data["x"], data["y"], data["z"])
+            accepted, reason = self._filter_position(data, raw_pos, t_capture)
+            if accepted is None:
                 self._coast_guidance(t_capture)
-                self._record_telemetry(data, "rejected", reason="implausible_velocity")
+                self._record_telemetry(data, "rejected", reason=reason)
                 self._refresh_pos_color()
                 self._refresh_nav_label()
                 return
 
-            # Raw OCR position (pre-median) — the input an offline filter needs.
-            raw_pos = (data["x"], data["y"], data["z"])
-
-            # Apply per-axis median smoothing over the last N accepted reads.
-            # Resets on OOC change (legitimate teleport — buffer is stale).
-            if (
-                self.current_data.get("ooc")
-                and data.get("ooc")
-                and not _zones_match(data["ooc"], self.current_data["ooc"])
-            ):
-                self._pos_buffer.clear()
-            self._pos_buffer.append((data["x"], data["y"], data["z"]))
-            if len(self._pos_buffer) > self._POS_BUFFER_SIZE:
-                self._pos_buffer.pop(0)
-            sx = sorted(p[0] for p in self._pos_buffer)
-            sy = sorted(p[1] for p in self._pos_buffer)
-            sz = sorted(p[2] for p in self._pos_buffer)
-            mid = len(self._pos_buffer) // 2
-            smoothed = dict(data)
-            smoothed["x"] = sx[mid]
-            smoothed["y"] = sy[mid]
-            smoothed["z"] = sz[mid]
-            data = smoothed
-
+            data = accepted
             self.current_data = data
             self.pos_label.setText(
                 f"X: {data['x']:>10.2f}   Y: {data['y']:>10.2f}\n"
                 f"Z: {data['z']:>10.2f}"
             )
-            self._last_coord_ts = time.monotonic()
+            self._last_coord_ts = t_capture
             self.poi_data_updated.emit(data)
 
             # Updates target zone tracking (lock after 1st match,
             # grace period 3 min otherwise — see NavigationEngine).
             self.nav.update_zone_tracking(data)
 
-            self._update_bearing_state(data, t_capture)
+            self._update_bearing_state(data)
 
             dist_km = self.nav.calculate_distance(data)
             if dist_km is None:
@@ -1367,7 +1361,52 @@ class GPSOverlay(QMainWindow):
     # even needing the velocity gate.
     _SIGN_FLIP_MIRROR_TOL_KM = 5.0
 
-    def _is_velocity_implausible(self, new_data):
+    def _filter_position(self, data, raw_pos, t_capture):
+        """Validate a fix before it reaches the median, POI manager or guidance."""
+        if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in raw_pos):
+            return None, "invalid_coordinates"
+        flight = self._flight.snapshot()
+        zone = data.get("ooc")
+        changed_zone = zone and self._last_known_ooc and not _zones_match(zone, self._last_known_ooc)
+        previous = self._last_raw_fix
+        if previous and t_capture <= previous[0]:
+            return None, "out_of_order"
+        new_epoch = self._flight_epoch != flight.epoch
+        if changed_zone or new_epoch or (previous and t_capture - previous[0] > 5.0):
+            self._velocity_tracker.reset()
+            self._pos_buffer.clear()
+            self._last_raw_fix = previous = None
+            self._last_vel_heading = None
+            self._heading_unstable_until = 0.0
+            self._smoothed_distance_km = None
+        self._flight_epoch = flight.epoch
+        limit = None
+        if (previous and self._beta and flight.samples
+                and _zones_match(zone, self.current_data.get("ooc"))):
+            limit = travel_limit_km(flight.samples, previous[0], t_capture)
+        if limit is not None:
+            if math.dist(previous[1], raw_pos) > limit:
+                return None, "telemetry_speed"
+        elif previous and self._is_velocity_implausible(data, t_capture):
+            return None, "implausible_velocity"
+
+        # A speed-checked moving fix should not lag behind a seven-scan median.
+        # At rest a short median still suppresses position jitter.
+        window = self._POS_BUFFER_SIZE
+        if limit is not None:
+            window = 3 if flight.samples[-1].speed_m_s < 1.0 else 1
+        candidate = (self._pos_buffer + [raw_pos])[-window:]
+        mid = len(candidate) // 2
+        x, y, z = (sorted(axis)[mid] for axis in zip(*candidate))
+        if not self._velocity_tracker.add_sample(x, y, z, t_capture):
+            return None, "kalman"
+        self._pos_buffer = candidate
+        self._last_raw_fix = (t_capture, raw_pos)
+        if zone:
+            self._last_known_ooc = zone
+        return dict(data, x=x, y=y, z=z), None
+
+    def _is_velocity_implausible(self, new_data, t_capture):
         """True if new position implies a physically impossible jump.
 
         Three independent gates (any one of which triggers rejection):
@@ -1395,7 +1434,7 @@ class GPSOverlay(QMainWindow):
         cur_ooc = self.current_data.get("ooc")
         if new_ooc and cur_ooc and not _zones_match(new_ooc, cur_ooc):
             return False
-        dt = time.monotonic() - self._last_coord_ts
+        dt = t_capture - self._last_coord_ts
         if dt <= 0 or dt > 5.0:
             return False
 
@@ -1551,40 +1590,8 @@ class GPSOverlay(QMainWindow):
             )
             self._dot_opacity = not self._dot_opacity
 
-    def _update_bearing_state(self, data, t_capture=None):
-        """Updates velocity and bearing offsets from OCR coordinates.
-
-        ``t_capture`` is the monotonic timestamp of the frame grab. When
-        available it is used as the velocity sample time so dt matches the
-        capture interval; otherwise we fall back to the handling time.
-        """
-        # If OOC changed, coordinates are in different frame → reset
-        # tracker to avoid spurious velocity. Uses fuzzy comparison
-        # to ignore OCR variations in zone name.
-        current_ooc = data.get("ooc")
-        if current_ooc is not None and not _zones_match(current_ooc, self._last_known_ooc or ""):
-            if self._last_known_ooc is not None:
-                logger.info(
-                    f"OOC zone change: {self._last_known_ooc} → {current_ooc}, "
-                    f"VelocityTracker reset"
-                )
-                self._velocity_tracker.reset()
-            self._last_known_ooc = current_ooc
-
-        if data.get("x") is not None:
-            self._velocity_tracker.add_sample(
-                data["x"], data["y"], data["z"],
-                t_capture if t_capture is not None else time.monotonic(),
-            )
-            if self.nav.target:
-                logger.debug(
-                    "OCR Position: X=%.2f Y=%.2f Z=%.2f | "
-                    "Target '%s': X=%.2f Y=%.2f Z=%.2f",
-                    data["x"], data["y"], data["z"],
-                    self.nav.target.get("name", "?"),
-                    self.nav.target["x"], self.nav.target["y"], self.nav.target["z"],
-                )
-
+    def _update_bearing_state(self, data):
+        """Compute track guidance only after the tracker accepted the fix."""
         velocity = self._velocity_tracker.velocity if self._velocity_tracker.is_moving else None
 
         if velocity is None or self.nav.target is None:
@@ -1671,6 +1678,57 @@ class GPSOverlay(QMainWindow):
             if bearing is not None:
                 self._smoothed_yaw_off, self._smoothed_pitch_off = bearing
 
+    def _apply_flight_mode(self):
+        self._beta = self.config_manager.use_game_telemetry()
+        self._title_label.setText("SPACEDRIVE GPS   BETA" if self._beta else "SPACEDRIVE GPS")
+        self.flight_label.setVisible(self._beta)
+        self._apply_compact_mode(self._compact_mode)
+        if self._beta:
+            self._flight.start(load_passphrase())
+            self._flight_timer.start(50)
+        else:
+            self._flight_timer.stop()
+            self._flight.stop()
+        self._refresh_flight()
+
+    def _refresh_flight(self):
+        """Refresh heading independently of OCR, including rotations in place."""
+        snapshot = self._flight.snapshot()
+        sample = snapshot.samples[-1] if snapshot.samples else None
+        correction = None
+        if sample is None:
+            statuses = {
+                "unauthenticated": "Check passphrase in Navigation",
+                "connecting": "Connecting to game",
+                "connected": "Waiting for flight instruments",
+                "stale": "Telemetry paused",
+                "unavailable": "Waiting for game telemetry",
+                "error": "Telemetry unavailable",
+            }
+            text = "OCR  ·  " + statuses.get(snapshot.status, "Live")
+        else:
+            heading = sample.heading_deg
+            hdg = "—" if heading is None else f"{round(heading) % 360:03d}°"
+            text = f"HDG {hdg}   {sample.speed_m_s:.0f} m/s"
+            age = self._coord_age_s()
+            if (sample.planetary and snapshot.epoch == self._flight_epoch
+                    and not self._capture_error and age is not None and age < self._stale_threshold_s
+                    and self._velocity_tracker.integrity == "FRESH"
+                    and self._smoothed_distance_km is not None
+                    and self._smoothed_distance_km * 1000 >= self._arrival_radius_m):
+                bearing = compass_bearing_deg(self.current_data, self.nav.target)
+                correction = heading_correction_deg(bearing, heading)
+                if correction is not None:
+                    turn = round(correction)
+                    direction = "↑"
+                    if turn:
+                        direction = "→" if turn > 0 else "←"
+                    text += f"   BRG {round(bearing) % 360:03d}° {direction}{abs(turn)}°"
+        self.flight_label.setText(text)
+        if self._has_compass_correction != (correction is not None):
+            self._has_compass_correction = correction is not None
+            self._refresh_nav_label()
+
     def _refresh_nav_label(self):
         """Updates nav_label: target, distance and heading merged."""
         _font_css = (
@@ -1737,14 +1795,15 @@ class GPSOverlay(QMainWindow):
             is_surface = self.nav.target.get("kind") == "surface"
             pitch_arg = None if is_surface else self._smoothed_pitch_off
             arrow = _velocity_arrow(self._smoothed_yaw_off, pitch_arg)
-            arrow_str = f"  {arrow}"
+            prefix = "TRK " if self._beta else ""
+            arrow_str = f"  {prefix}{arrow}"
             logger.debug(
                 "Velocity arrow: yaw_off=%.1f° pitch_off=%s → '%s'",
                 self._smoothed_yaw_off,
                 f"{self._smoothed_pitch_off:.1f}°" if self._smoothed_pitch_off is not None else "N/A",
                 arrow,
             )
-        else:
+        elif not self._has_compass_correction:
             abs_bearing = calculate_absolute_bearing(self.current_data, self.nav.target)
             if abs_bearing:
                 arrow = _world_arrow(abs_bearing)
@@ -1766,7 +1825,7 @@ class GPSOverlay(QMainWindow):
         # In compact mode: hide coordinates and separator, reduce window height from 155 to 95
         self.pos_label.setVisible(not enabled)
         self.sep2.setVisible(not enabled)
-        height = 95 if enabled else 155
+        height = (95 if enabled else 155) + (26 if self._beta else 0)
         # Get current geometry and update height only
         geo = self.geometry()
         self.setGeometry(geo.x(), geo.y(), geo.width(), height)
@@ -2056,6 +2115,9 @@ class GPSOverlay(QMainWindow):
         # from a clean state with the new noise std, which is the safe path —
         # the tracker re-seeds on the next OCR sample anyway.
         self._velocity_tracker = self._build_velocity_tracker()
+        if self._beta or self.config_manager.use_game_telemetry():
+            self._apply_flight_mode()
+            self._reset_capture_navigation()
         logger.info("Velocity tracker rebuilt with updated Kalman settings")
 
         # Apply the telemetry toggle live (enable/disable without a restart).
@@ -2140,6 +2202,8 @@ class GPSOverlay(QMainWindow):
         so the overlay stops painting bearing/distance toward a stale POI.
         """
         self._velocity_tracker.reset()
+        self._pos_buffer.clear()
+        self._last_raw_fix = None
         self._smoothed_yaw_off = None
         self._smoothed_pitch_off = None
         self._last_raw_yaw_off = None
@@ -2245,6 +2309,8 @@ class GPSOverlay(QMainWindow):
         if self._quitting:
             return
         self._quitting = True
+        self._flight_timer.stop()
+        self._flight.stop()
         request_background_tasks_stop()
         self.timer.stop()
         self._color_refresh_timer.stop()

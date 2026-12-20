@@ -184,6 +184,7 @@ class ConfigManager:
                 'reset_gps_nav': 'shift+f5',
             },
             'Navigation': {
+                'mode': 'live',
                 'arrival_radius_m': '1000.0',
             },
             'Kalman': {
@@ -216,6 +217,9 @@ class ConfigManager:
             self.save()
 
     # Quick-access methods for frequently used settings
+
+    def use_game_telemetry(self):
+        return self.get('Navigation', 'mode', fallback='live') == 'beta'
 
     def get_scan_interval(self):
         """Return the OCR scan interval in milliseconds."""

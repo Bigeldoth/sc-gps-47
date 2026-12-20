@@ -15,12 +15,13 @@ from PyQt6.QtWidgets import (QApplication, QDialog, QVBoxLayout, QHBoxLayout, QL
                              QSlider, QPushButton, QTableWidget, QTableWidgetItem,
                              QHeaderView, QMessageBox, QKeySequenceEdit, QWidget,
                              QTabWidget, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox,
-                             QFormLayout)
+                             QFormLayout, QLineEdit, QScrollArea)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QSize, QUrl
 from PyQt6.QtGui import QDesktopServices, QFont, QIcon
 
 from app_paths import bundle_dir
 from capture_monitors import list_capture_monitors
+import flight_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -448,6 +449,34 @@ class OptionsWindow(QDialog):
     def _create_navigation_tab(self):
         widget = QWidget()
         layout = QVBoxLayout()
+        layout.addWidget(self._section_title("Guidance mode"))
+        self.navigation_mode = QComboBox()
+        self.navigation_mode.addItem("Live — Classic OCR", "live")
+        self.navigation_mode.addItem("Beta — OCR + Star Citizen telemetry", "beta")
+        layout.addWidget(self.navigation_mode)
+        self.game_settings = QWidget()
+        beta = QVBoxLayout(self.game_settings)
+        beta.setContentsMargins(0, 0, 0, 0)
+        beta.addWidget(self._hint(
+            "In Star Citizen, enable Game Telemetry under Options → Comms, FOIP, VR "
+            "& Head Tracking. Choose Local Only and keep the debug HUD on for coordinates. "
+            "SpaceDrive reads flight instruments locally and falls back to OCR."
+        ))
+        self.game_passphrase = QLineEdit()
+        self.game_passphrase.setMaxLength(128)
+        self.game_passphrase.setEchoMode(QLineEdit.EchoMode.Password)
+        self.game_passphrase.setAccessibleName("Game Telemetry Passphrase")
+        self.game_passphrase.setPlaceholderText("Game Telemetry Passphrase")
+        beta.addWidget(self.game_passphrase)
+        beta.addWidget(self._hint(
+            "Save to connect. Your passphrase is kept in Windows Credential Manager "
+            "under SpaceDrive/StarCitizen/Telemetry. Leave blank to reuse it."
+        ))
+        layout.addWidget(self.game_settings)
+        self.game_settings.hide()
+        self.navigation_mode.currentIndexChanged.connect(
+            lambda: self.game_settings.setVisible(self.navigation_mode.currentData() == "beta")
+        )
         layout.addWidget(self._section_title("Arrival Precision"))
 
         form = QFormLayout()
@@ -553,7 +582,11 @@ class OptionsWindow(QDialog):
 
         layout.addStretch()
         widget.setLayout(layout)
-        return widget
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setWidget(widget)
+        return scroll
 
     # ----- OCR tab -----
     def _create_ocr_tab(self):
@@ -1208,6 +1241,7 @@ class OptionsWindow(QDialog):
         self.compact_mode_check.setChecked(self._cfg_bool('Overlay', 'compact_mode', False))
 
         # Navigation
+        self.navigation_mode.setCurrentIndex(1 if cfg.use_game_telemetry() else 0)
         self.arrival_radius_spin.setValue(int(round(cfg.get_arrival_radius_m())))
         self.kalman_max_speed_spin.setValue(cfg.get_kalman_max_speed_km_s())
         self.kalman_sigma_a_spin.setValue(cfg.get_kalman_sigma_a())
@@ -1335,6 +1369,22 @@ class OptionsWindow(QDialog):
     def _save_and_close(self):
         try:
             cfg = self.config_manager
+            mode = self.navigation_mode.currentData()
+            if mode == "beta":
+                secret = self.game_passphrase.text()
+                if (secret and not secret.strip()) or (not secret and not flight_credentials.load_passphrase()):
+                    QMessageBox.warning(self, "Game telemetry", "Enter your Game Telemetry Passphrase.")
+                    self.tabs.setCurrentIndex(1)
+                    self.game_passphrase.setFocus()
+                    return
+                if secret and (not secret.isascii() or not secret.isprintable()):
+                    QMessageBox.warning(self, "Game telemetry", "Use the printable ASCII passphrase from the game.")
+                    return
+                if secret and not flight_credentials.save_passphrase(secret):
+                    QMessageBox.warning(self, "Game telemetry", "Windows Credential Manager is unavailable.")
+                    return
+            self.game_passphrase.clear()
+            self._set_cfg('Navigation', 'mode', mode)
 
             cfg.set_check_on_startup(self.check_updates_on_startup.isChecked())
 

@@ -4,12 +4,24 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE.txt)
 [![Python: 3.10–3.14](https://img.shields.io/badge/Python-3.10%E2%80%933.14-yellow.svg)](https://www.python.org/)
-[![Anti-cheat](https://img.shields.io/badge/EAC-safe-green.svg)](#anti-cheat-security)
 [![Download](https://img.shields.io/github/v/release/Bigeldoth/sc-gps-47?label=download&include_prereleases)](https://github.com/Bigeldoth/sc-gps-47/releases/latest)
 
 > **Installer hosted on the project VPS** — see the [latest release](https://github.com/Bigeldoth/sc-gps-47/releases/latest) for the direct download link, or fetch the always-current pointer at [`/releases/latest.json`](https://padek-interactive.tech/releases/latest.json).
 
-SpaceDrive continuously reads coordinates from the third text line of the game's debug HUD (`Zone: <name> Pos: X Y Z`) and provides an always-on-top overlay with distance, heading and data freshness indicator. The zone name may vary; no `OOC` prefix is required. No memory reading — 100% screenshot-based.
+SpaceDrive continuously reads coordinates from the third text line of the game's debug HUD (`Zone: <name> Pos: X Y Z`) and provides an always-on-top overlay with distance, heading and data freshness indicator. The zone name may vary; no `OOC` prefix is required.
+
+## SpaceDrive 2.0 navigation modes
+
+**Live** is the default, including after an update. It uses the existing OCR navigation.
+**Beta** adds local ship instruments from the [Star Citizen Telemetry API](https://developers.robertsspaceindustries.com/sc/sdk/5.0.0/telemetry/).
+
+1. Keep `r_DisplayInfo 2` enabled for coordinates. In Star Citizen, open Options → Comms, FOIP, VR & Head Tracking, select Local Only and enable Game Telemetry. Actions can stay off.
+2. Press Shift+F2 in SpaceDrive. Under Navigation select Beta, enter the Game Telemetry Passphrase and save. Windows Credential Manager stores it under `SpaceDrive/StarCitizen/Telemetry`. To replace a regenerated passphrase enter the new one and save again.
+3. In the pilot seat, HDG shows the compass heading. The speed readout is in m/s. SpaceDrive integrates recent speed samples to check for impossible jumps in OCR positions. On foot, during quantum travel or if the feed drops, regular OCR guidance takes over.
+4. For a surface destination in the same known coordinate frame, BRG shows the experimental bearing and turn from the ship's nose when planetary altitude is available. The local north convention (+Z) still needs verification in game. TRK shows the turn from the direction of travel, which may differ during lateral or decoupled flight.
+
+Switch back to Live and save to disconnect. Flight data stays on this computer.
+SpaceDrive is an independent, free community project, unaffiliated with RSI and Cloud Imperium Games.
 
 ---
 
@@ -231,7 +243,7 @@ SpaceDrive is **100% external**:
 - No DLL injection, hooks, or game file modification.
 - PyQt6 overlay is a standard Windows window, transparent to clicks.
 
-Star Citizen has used **Easy Anti-Cheat (EAC)** since November 2021. Any memory-reading-based solution (like Sanderling for EVE) would result in a ban. Our OCR approach is the only compatible path.
+Beta mode reads the official local telemetry stream. It sends no gameplay commands.
 
 ---
 
